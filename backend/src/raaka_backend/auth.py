@@ -38,3 +38,18 @@ def verify_bearer_token(presented: str | None, auth: AuthSettings) -> bool:
     if not expected or not presented:
         return False
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+def muse_relay_configured(auth: AuthSettings) -> bool:
+    """True when a distinct Muse relay token is configured (value never exposed)."""
+    token = auth.muse_relay_token.get_secret_value() if auth.muse_relay_token else ""
+    device = auth.bearer_token.get_secret_value() if auth.bearer_token else ""
+    return len(token) >= 16 and token != device
+
+
+def verify_muse_relay_token(presented: str | None, auth: AuthSettings) -> bool:
+    """Verify Muse-side relay auth. Fails closed; device token never satisfies this."""
+    if not muse_relay_configured(auth) or not presented:
+        return False
+    expected = auth.muse_relay_token.get_secret_value()  # type: ignore[union-attr]
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))

@@ -7,7 +7,7 @@
 cd /home/antigravity/raaka/backend
 .venv/bin/pytest -v
 ```
-Latest verified run: **`58 passed in 11.58s`** (test `state_dir` isolated per test via `tmp_path`).
+Latest verified run: **`62 passed, 1 skipped`** (test `state_dir` isolated per test via `tmp_path`).
 
 Suites:
 - `test_app_startup.py` (3): Health check (`phase_3_noca_integration`, `noca_integrated: true`), `/api/v1/info` (default provider `gemini`, unconfigured until validated), secret redaction.
@@ -22,6 +22,7 @@ Suites:
   - English/Telugu secret redaction & bilingual step progress formatting (`Step 2/4` / `దశ 2/4`)
   - Multi-step YouTube music flow (`open_app` → `type_text` → `tap_element`) with post-step verification, duplicate `task_id` prevention on reconnect, persistence across backend restart, and history clearing
   - Failed-step verification honesty (never reports `verified: true` when `verify_screen_state` fails)
+- `test_muse_relay.py` (5): Fake-device Muse relay end-to-end (claim → action → result → finish), device/relay auth separation, stale `state_id` rejection, sensitive-action on-device approval, `ask_user`, step cap, STOP handling, expiry, screenshot cleanup, relay-token config validation.
 - `test_provider_manager.py` (8): Fernet encrypted vault, masking/scrubbing, capability registry, Gemini default, native Gemini/Ollama adapters, zero silent fallback, REST CRUD/redaction.
 - `test_protocol.py` (14): All **10** shared JSON fixtures + invalid message rejection.
 - `test_safety.py` (5): Read-only, normal, sensitive confirmation, hard-blocked, plus **Telugu** sensitive/blocked keywords & Telugu `AgentBridge._build_execution_context` check.
@@ -37,7 +38,7 @@ gradle --no-daemon testDebugUnitTest assembleDebug
 
 Latest verified run: **`BUILD SUCCESSFUL in 45s`**, **`33/33` tests passed**:
 - `ProtocolModelsTest.kt` (3): All **10** shared JSON fixtures + invalid version/type rejection.
-- `ProviderModelsTest.kt` (4): 5-provider catalog with Gemini default, credential masking, loopback check, masked serialization round-trip.
+- `ProviderModelsTest.kt` (4): 6-provider catalog (incl. Muse (relay), no API key) with Gemini default, credential masking, loopback check, masked serialization round-trip.
 - `HistoryStoreTest.kt` (2): English/Telugu secret redaction in `HistorySanitizer`, `task_id` deduplication, retention cap pruning, and `clear()`.
 - `UiTreeBuilderTest.kt` (5): Structured tree/parent-child JSON, null/empty window, depth & node caps, cycle detection, password/OTP redaction, child `release()`.
 - `AppCatalogMatcherTest.kt` (2): Deduplication, sorting, filtering, exact/prefix/substring match, missing app.

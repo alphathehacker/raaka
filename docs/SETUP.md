@@ -70,5 +70,6 @@ No LLM provider or API key is hardcoded. Supported configuration keys in `raaka.
 - `provider = "openai"`
 - `provider = "ollama"`
 - `provider = "custom_openai"` (requires `base_url`)
+- `provider = "muse_relay"` (Muse (relay); no API key, requires `RAAKA_AUTH__MUSE_RELAY_TOKEN`)
 
 Set `model = "<model-id>"` and supply credentials only via `RAAKA_LLM__API_KEY`.

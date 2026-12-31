@@ -16,13 +16,17 @@ class ProviderModelsTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Test
-    fun builtInCatalogContainsAllFiveProvidersWithGeminiDefault() {
+    fun builtInCatalogContainsAllProvidersWithGeminiDefault() {
         val kinds = ProviderSecurity.builtInCatalog.map { it.kind }.toSet()
-        assertEquals(setOf("gemini", "openai", "nvidia_nim", "ollama", "custom_openai"), kinds)
+        assertEquals(setOf("gemini", "openai", "nvidia_nim", "ollama", "custom_openai", "muse_relay"), kinds)
         val gemini = ProviderSecurity.catalogItem("gemini")
         assertTrue(gemini.isDefault)
         assertTrue(gemini.requiresApiKey)
         assertFalse(ProviderSecurity.catalogItem("ollama").requiresApiKey)
+        val muse = ProviderSecurity.catalogItem("muse_relay")
+        assertEquals("Muse (relay)", muse.displayName)
+        assertFalse(muse.requiresApiKey)
+        assertEquals("muse", muse.defaultModel)
     }
 
     @Test

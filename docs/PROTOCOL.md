@@ -23,6 +23,16 @@ Field names, data types, and error codes match verbatim across:
   - `GET /api/v1/tasks/{task_id}/events`
   - `POST /api/v1/tasks/{task_id}/respond`
   - `POST /api/v1/tasks/{task_id}/stop`
+- Muse relay endpoints (separate Muse relay bearer auth; see
+  `docs/MULTI_LLM_PROVIDERS.md`): `POST /api/v1/muse-relay/claim`,
+  `GET /api/v1/muse-relay/tasks/{task_id}/screen-state`,
+  `POST /api/v1/muse-relay/tasks/{task_id}/actions`,
+  `POST /api/v1/muse-relay/tasks/{task_id}/ask-user`,
+  `POST /api/v1/muse-relay/tasks/{task_id}/finish`,
+  `POST /api/v1/muse-relay/tasks/{task_id}/stop`, plus the non-secret
+  `GET /api/v1/muse-relay/pending` flag. Device protocol `v1.0` is unchanged;
+  relay actions reuse `controller.action` / `controller.result` and the
+  existing task status/approval/result messages.
 - Reconnection: Android `BackendWebSocketClient` uses exponential backoff (1s–30s) and `ActionDispatcher` suppresses duplicate `action_id` execution via a bounded LRU cache (`128` entries).
 
 ## Message Types

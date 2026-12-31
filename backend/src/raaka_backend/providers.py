@@ -7,6 +7,7 @@ Supports:
 3. NVIDIA NIM
 4. Ollama (local endpoint, normally without API key)
 5. Custom OpenAI-compatible endpoints
+6. Muse relay (queue to the user's Muse agent; no LLM API key)
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from .config import LLMProviderKind, LLMSettings
 
 DEFAULT_PROVIDER_KIND: LLMProviderKind = "gemini"
-APIFormat = Literal["gemini_native", "openai_compat", "ollama_native"]
+APIFormat = Literal["gemini_native", "openai_compat", "ollama_native", "muse_relay"]
 
 
 class ProviderError(RuntimeError):
@@ -156,6 +157,23 @@ SUPPORTED_PROVIDERS: dict[LLMProviderKind, ProviderDescriptor] = {
             tool_calling=True,
             structured_output=True,
             streaming=True,
+        ),
+    ),
+    "muse_relay": ProviderDescriptor(
+        kind="muse_relay",
+        display_name="Muse (relay)",
+        default_base_url="http://127.0.0.1:8443",
+        default_model="muse",
+        api_format="muse_relay",
+        supports_openai_compat=False,
+        supports_custom_endpoint=True,
+        requires_api_key=False,
+        suggested_models=("muse",),
+        default_capabilities=ModelCapabilities(
+            image_input=True,
+            tool_calling=True,
+            structured_output=True,
+            streaming=False,
         ),
     ),
     "custom_openai": ProviderDescriptor(

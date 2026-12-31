@@ -22,6 +22,7 @@ from noca_agent.store import Store, StoreError
 from .android_controller import AndroidControllerFoundation
 from .config import RaakaSettings
 from .logging_setup import log_event
+from .muse_relay import MuseRelayService
 from .noca_android_tools import NOCAAndroidClient
 from .protocol import (
     AndroidActionType,
@@ -168,6 +169,13 @@ class AgentBridge:
         self._running_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._task_sessions: dict[str, str] = {}
         self._task_languages: dict[str, str] = {}
+        self.muse_relay = MuseRelayService(
+            settings,
+            sessions,
+            controller,
+            emit_ws=self._emit_ws,
+            redact=redact_sensitive_text,
+        )
 
     def loaded_skills(self) -> list[dict[str, Any]]:
         """Return validated Android SKILL.md metadata loaded from android_skills/."""
@@ -246,6 +254,28 @@ class AgentBridge:
             }
         except StoreError:
             pass
+
+        # Muse relay: no LLM API call. Queue for Muse to claim instead of NOCA.
+        if (
+            self.planner_model is None
+            and self.executor_model is None
+            and self.provider_manager is not None
+            and self.provider_manager.is_muse_relay_active()
+        ):
+            relay_existing = self.muse_relay.get(tid)
+            if relay_existing is not None:
+                return {
+                    "task_id": tid,
+                    "session_id": session_id,
+                    "status": relay_existing.status,
+                    "duplicate": True,
+                }
+            data = await self.muse_relay.create_task(
+                session_id, query, task_id=tid, language=language
+            )
+            self._task_sessions[tid] = session_id
+            self._task_languages[tid] = language
+            return data
 
         planner_model, executor_model, provider_info = self._require_llm_ready()
         session = self.sessions.get(session_id)
@@ -450,7 +480,13 @@ class AgentBridge:
         decision: str | None = None,
         answer: str | None = None,
     ) -> dict[str, Any]:
-        """Record user approval/denial or answer and resume the paused NOCA task."""
+        """Record user approval/denial or answer and resume the paused task."""
+        if self.muse_relay.get(task_id) is not None:
+            handled = await self.muse_relay.handle_approval_response(
+                task_id, request_id, decision=decision, answer=answer
+            )
+            assert handled is not None
+            return handled
         planner_model, executor_model, _provider_info = self._require_llm_ready()
         response = {"answer": answer} if answer is not None else {"decision": decision}
         try:
@@ -506,8 +542,10 @@ class AgentBridge:
         self._running_tasks[task_id] = bg_task
         return {"task_id": task_id, "status": "resuming", "request_id": request_id, "response": response}
 
-    async def stop_task(self, task_id: str, reason: str = "user_requested") -> dict[str, Any]:
-        """Cooperatively stop an active NOCA task and cancel pending device actions."""
+    async def stop_task(self, task_id: str, reason: str = "user_requested", *, notify_device: bool = True) -> dict[str, Any]:
+        """Cooperatively stop an active task and cancel pending device actions."""
+        if self.muse_relay.get(task_id) is not None:
+            return await self.muse_relay.stop(task_id, reason=reason, notify_device=notify_device)
         try:
             self.store.queue_control(task_id, f"stop-{uuid4().hex[:12]}", "stop")
         except StoreError:
@@ -522,6 +560,13 @@ class AgentBridge:
 
     async def wait_for_task(self, task_id: str, timeout: float = 15.0) -> dict[str, Any]:
         """Await a background task (primarily for deterministic integration tests)."""
+        relay_task = self.muse_relay.get(task_id)
+        if relay_task is not None:
+            if relay_task.dispatch_task is not None and not relay_task.dispatch_task.done():
+                await asyncio.wait_for(
+                    asyncio.shield(relay_task.dispatch_task), timeout=timeout
+                )
+            return self.get_task(task_id)
         bg = self._running_tasks.get(task_id)
         if bg is not None:
             await asyncio.wait_for(bg, timeout=timeout)
@@ -576,6 +621,9 @@ class AgentBridge:
         return {"deleted_tasks": removed, "retained_active": len(active_ids)}
 
     def list_tasks(self) -> list[dict[str, Any]]:
+        relay_rows = [
+            {**row, "query": row["goal"]} for row in self.muse_relay.list_tasks()
+        ]
         rows = self.store.list_tasks()
         sanitized: list[dict[str, Any]] = []
         for row in rows:
@@ -583,9 +631,14 @@ class AgentBridge:
             if isinstance(copy.get("query"), str):
                 copy["query"] = redact_sensitive_text(copy["query"])
             sanitized.append(copy)
-        return sanitized
+        return relay_rows + sanitized
 
     def get_task(self, task_id: str) -> dict[str, Any]:
+        relay_task = self.muse_relay.get(task_id)
+        if relay_task is not None:
+            data = self.muse_relay.public_dict(relay_task)
+            data["query"] = data["goal"]
+            return data
         try:
             data = self.store.read_task(task_id)
         except StoreError as err:
@@ -599,6 +652,13 @@ class AgentBridge:
         return data
 
     def get_events(self, task_id: str, *, after: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        relay_task = self.muse_relay.get(task_id)
+        if relay_task is not None:
+            events = [
+                {"seq": i + 1, "type": "muse_relay.step", **step}
+                for i, step in enumerate(relay_task.history)
+            ]
+            return events[after : after + limit]
         try:
             return self.store.events(task_id, after=after, limit=limit)
         except StoreError as err:

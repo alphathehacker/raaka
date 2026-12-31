@@ -21,6 +21,9 @@ action_timeout_seconds = 30.0
 [auth]
 # Supply the actual token via RAAKA_AUTH__BEARER_TOKEN (minimum 16 chars in production).
 bearer_token_env = "RAAKA_AUTH__BEARER_TOKEN"
+# Muse (relay) only: separate Muse-side token via RAAKA_AUTH__MUSE_RELAY_TOKEN.
+# Must differ from the device bearer token. Never commit a real value.
+muse_relay_token_env = "RAAKA_AUTH__MUSE_RELAY_TOKEN"
 require_auth = true
 
 [logging]
@@ -37,6 +40,12 @@ model = ""
 base_url = ""
 api_key_env = "RAAKA_LLM__API_KEY"
 timeout_seconds = 60.0
+
+[relay]
+# Muse relay queue limits (in-memory; screenshots are never persisted).
+step_cap = 25
+task_ttl_seconds = 900.0
+claim_lease_seconds = 120.0
 
 [noca]
 # Path to the unmodified upstream NVIDIA/NOCA checkout for read-only verification.

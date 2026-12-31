@@ -91,8 +91,11 @@ def test_default_provider_is_gemini_unconfigured(dev_settings):
         "nvidia_nim",
         "ollama",
         "custom_openai",
+        "muse_relay",
     }
     assert SUPPORTED_PROVIDERS["ollama"].requires_api_key is False
+    assert SUPPORTED_PROVIDERS["muse_relay"].requires_api_key is False
+    assert SUPPORTED_PROVIDERS["muse_relay"].display_name == "Muse (relay)"
 
 
 def test_native_gemini_adapter_request_stream_and_auth_error():

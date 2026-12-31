@@ -94,7 +94,8 @@ fun AiProvidersScreen(
 
         Text(
             "Google Gemini is the initial default provider, but Raaka stays provider-independent. " +
-                "API keys are encrypted in Android Keystore and backend vault, sent only over TLS/WSS " +
+                "Muse (relay) needs no API key: tasks queue on your backend for Muse to claim. " +
+                "Other API keys are encrypted in Android Keystore and backend vault, sent only over TLS/WSS " +
                 "(or loopback dev), and never shown in full after saving.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -302,6 +303,17 @@ fun AiProvidersScreen(
             singleLine = true,
         )
 
+        if (selectedKind == "muse_relay") {
+            Text(
+                "Muse (relay) uses your Raaka backend as a queue: no API key and no model " +
+                    "to configure here. The backend needs its separate Muse relay token set, " +
+                    "and Muse claims each task step by step. On-device approval still applies.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (selectedKind != "muse_relay") {
         OutlinedTextField(
             value = modelName,
             onValueChange = { modelName = it },
@@ -336,6 +348,7 @@ fun AiProvidersScreen(
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(
@@ -344,7 +357,11 @@ fun AiProvidersScreen(
                     busy = true
                     errorMessage = null
                     val targetId = editingProviderId ?: selectedKind
-                    val submittedKey = apiKeyInput.trim().ifEmpty { null }
+                    val submittedKey = if (selectedKind == "muse_relay") {
+                        null
+                    } else {
+                        apiKeyInput.trim().ifEmpty { null }
+                    }
                     // Immediately clear raw secret input from Compose state.
                     apiKeyInput = ""
                     val localRecord = ProviderRecord(

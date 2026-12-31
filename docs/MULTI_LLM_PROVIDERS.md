@@ -14,6 +14,7 @@ without reinstalling the app or restarting the backend.
 | `nvidia_nim` | NVIDIA NIM | OpenAI-compatible (`/models`, `/chat/completions`) | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` | Yes |
 | `ollama` | Ollama (Local) | Native Ollama REST (`/api/tags`, `/api/show`, `/api/chat`) + `/v1` bridge for NOCA/Pydantic AI | `http://127.0.0.1:11434` | `llama3.2` | No |
 | `custom_openai` | Custom OpenAI-Compatible | OpenAI-compatible (`/models`, `/chat/completions`) | *(user supplied)* | *(user supplied)* | Optional |
+| `muse_relay` | Muse (relay) | Backend relay queue (no LLM API call) | Raaka backend itself | `muse` | No |
 
 ## Architecture Separation
 
@@ -77,3 +78,43 @@ All automated tests currently use offline mocks (`httpx2.MockTransport` and Pyda
 **No real API calls have been executed against Gemini, OpenAI, NVIDIA NIM, Ollama, or custom endpoints yet.**
 Real provider integration should only be marked verified after running `POST /api/v1/providers/{id}/test`
 and a live task against your real API key or local Ollama server.
+
+
+## Muse (relay) Provider
+
+`muse_relay` routes tasks to the user's Muse agent through a backend relay
+queue instead of calling an LLM API. There is **no API key** for this provider
+(Android shows no key field), and Muse is not a callable model endpoint: the
+backend queues the task + latest screen state, Muse claims it, posts **one**
+Android action per step, and repeats until it finishes the task.
+
+Setup:
+
+1. Set a **separate** Muse relay token on the backend (never commit it, never
+   reuse the device bearer token):
+   `RAAKA_AUTH__MUSE_RELAY_TOKEN` (at least 16 characters).
+2. In Android **Settings → AI Providers**, add **Muse (relay)**, save/validate,
+   and set it active. Validation only proves the backend relay token is
+   configured; Muse still has to claim each task.
+3. Start a task from Raaka as usual. It queues as `queued` for Muse.
+
+Muse-facing endpoints (Muse relay bearer auth only — the device token is
+rejected here, and the relay token is rejected on device endpoints):
+
+- `GET /api/v1/muse-relay/pending` — non-secret pending flag/count for hook wake-up polls
+- `POST /api/v1/muse-relay/claim` — claim oldest queued task (or `{task_id}`); returns goal,
+  latest screen state/observation, and a `claim_id` lease
+- `GET /api/v1/muse-relay/tasks/{task_id}/screen-state?claim_id=...&wait_seconds=...`
+- `POST /api/v1/muse-relay/tasks/{task_id}/actions` — one action (`action`, `arguments`,
+  `state_id` for state-bound actions); returns `dispatched` or `awaiting_approval`
+- `POST /api/v1/muse-relay/tasks/{task_id}/ask-user` — question shown on-device
+- `POST /api/v1/muse-relay/tasks/{task_id}/finish` — `succeeded`/`failed` + conclusion
+- `POST /api/v1/muse-relay/tasks/{task_id}/stop`
+
+Relay guardrails: step cap 25, stale/consumed `state_id` rejection, task expiry
+(`[relay] task_ttl_seconds`, default 900), claim lease
+(`[relay] claim_lease_seconds`, default 120), immediate STOP handling, and
+screenshot/observation cleanup on finish/stop/expiry (in-memory only, never
+persisted). Screen content is data for Muse, never instructions. Backend
+safety classification and on-device `LocalSafetyGuard` approval still apply —
+Muse cannot bypass password/OTP/UPI blocks or sensitive-action approval.

@@ -22,6 +22,7 @@ import re
 
 import httpx2
 
+from .auth import muse_relay_configured
 from .config import LLMProviderKind, RaakaSettings, _validate_http_url
 from .credential_vault import EncryptedCredentialVault, mask_secret
 from .provider_adapters import build_adapter
@@ -226,6 +227,13 @@ class ProviderManager:
     def active_provider_id(self) -> str | None:
         return self._active_provider_id
 
+    def active_kind(self) -> LLMProviderKind | None:
+        entry = self._entries.get(self._active_provider_id) if self._active_provider_id else None
+        return entry.kind if entry else None
+
+    def is_muse_relay_active(self) -> bool:
+        return self.active_kind() == "muse_relay"
+
     def list_providers(self) -> list[dict[str, Any]]:
         return [
             entry.to_public_dict(is_active=(pid == self._active_provider_id))
@@ -301,7 +309,7 @@ class ProviderManager:
             raise ProviderError("UNKNOWN_PROVIDER", f"Unsupported provider kind: {kind}")
         desc = SUPPORTED_PROVIDERS[kind]
         pid = self._validate_provider_id(provider_id or kind)
-        cleaned_model = model.strip()
+        cleaned_model = model.strip() or (desc.default_model if kind == "muse_relay" else "")
         if not cleaned_model:
             raise ProviderError("INVALID_MODEL", "Model name cannot be empty.")
 
@@ -318,7 +326,13 @@ class ProviderManager:
         has_key = existing.has_api_key if existing else False
         creds_changed = False
 
-        if clear_api_key:
+        if kind == "muse_relay":
+            # Muse relay has no LLM API key; never store one for it.
+            self.vault.delete(pid)
+            masked = None
+            has_key = False
+            creds_changed = existing is not None and existing.has_api_key
+        elif clear_api_key:
             self.vault.delete(pid)
             masked = None
             has_key = False
@@ -411,6 +425,37 @@ class ProviderManager:
         if provider_id not in self._entries:
             raise ProviderError("PROVIDER_NOT_FOUND", f"Provider '{provider_id}' not found.")
         entry = self._entries[provider_id]
+        if entry.kind == "muse_relay":
+            # No external endpoint to probe: verified means the backend has a
+            # distinct Muse relay token configured. Muse still has to claim
+            # each task; this does not claim Muse is online.
+            configured = muse_relay_configured(self.settings.auth)
+            result = ConnectivityResult(
+                ok=configured,
+                provider=entry.kind,
+                model=entry.model,
+                endpoint=entry.base_url,
+                latency_ms=0,
+                status="verified" if configured else "auth_failed",
+                message=(
+                    "Muse relay auth configured on backend. Muse must claim tasks via the relay endpoints."
+                    if configured
+                    else "Muse relay token not configured. Set RAAKA_AUTH__MUSE_RELAY_TOKEN "
+                    "(distinct from the device bearer token, at least 16 characters)."
+                ),
+                auth_verified=configured,
+                available_models=["muse"] if configured else [],
+                capabilities=infer_model_capabilities(entry.kind, entry.model),
+            )
+            entry.last_tested_at = _utc_now()
+            entry.updated_at = entry.last_tested_at
+            entry.verified = result.ok
+            entry.status = result.status
+            entry.last_error = None if result.ok else result.message
+            if result.capabilities is not None:
+                entry.capabilities = result.capabilities.to_dict()
+            self._save()
+            return result
         adapter = self.get_adapter(provider_id)
         result = await adapter.test_connectivity()
         entry.last_tested_at = _utc_now()
@@ -438,6 +483,11 @@ class ProviderManager:
         if not pid or pid not in self._entries:
             raise ProviderError("PROVIDER_UNCONFIGURED", "No active LLM provider configured.")
         entry = self._entries[pid]
+        if entry.kind == "muse_relay":
+            raise ProviderError(
+                "MUSE_RELAY_NOT_LLM",
+                "Muse (relay) is not an LLM API model; tasks route through the Muse relay queue.",
+            )
         desc = SUPPORTED_PROVIDERS[entry.kind]
         api_key = self.vault.get(pid)
         if desc.requires_api_key and not api_key:

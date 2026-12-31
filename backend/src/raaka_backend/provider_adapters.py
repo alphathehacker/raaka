@@ -833,4 +833,9 @@ def build_adapter(
             transport=transport,
             capability_overrides=capability_overrides,
         )
+    if kind == "muse_relay":
+        raise ProviderError(
+            "MUSE_RELAY_NOT_LLM",
+            "Muse (relay) has no LLM adapter; tasks route through the Muse relay queue.",
+        )
     raise ProviderError("UNKNOWN_PROVIDER", f"Unsupported provider kind: {kind}")

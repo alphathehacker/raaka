@@ -23,6 +23,7 @@ LLMProviderKind = Literal[
     "openai",
     "ollama",
     "custom_openai",
+    "muse_relay",
 ]
 
 
@@ -83,9 +84,13 @@ class ServerSettings(_StrictModel):
 class AuthSettings(_StrictModel):
     bearer_token_env: str = "RAAKA_AUTH__BEARER_TOKEN"
     bearer_token: SecretStr | None = None
+    # Muse relay auth is deliberately separate from the device bearer token:
+    # the phone must never be able to claim tasks or post actions as Muse.
+    muse_relay_token_env: str = "RAAKA_AUTH__MUSE_RELAY_TOKEN"
+    muse_relay_token: SecretStr | None = None
     require_auth: bool = True
 
-    @field_validator("bearer_token_env")
+    @field_validator("bearer_token_env", "muse_relay_token_env")
     @classmethod
     def valid_env_name(cls, value: str) -> str:
         if not value or not value.replace("_", "").isalnum() or value[0].isdigit():
@@ -115,11 +120,26 @@ class LLMSettings(_StrictModel):
 
     @model_validator(mode="after")
     def validate_provider_fields(self) -> LLMSettings:
+        if self.provider == "muse_relay":
+            # Muse is reached through the backend relay queue, not an LLM API.
+            if not self.model.strip():
+                self.model = "muse"
+            if not self.base_url:
+                self.base_url = "http://127.0.0.1:8443"
+            return self
         if self.provider != "unconfigured" and not self.model.strip():
             raise ValueError("selected LLM provider requires a non-empty model name")
         if self.provider == "custom_openai" and not self.base_url:
             raise ValueError("custom_openai provider requires base_url")
         return self
+
+
+class RelaySettings(_StrictModel):
+    """Muse relay queue limits (in-memory v1; screenshots are never persisted)."""
+
+    step_cap: int = Field(default=25, ge=1, le=25)
+    task_ttl_seconds: float = Field(default=900.0, gt=0, le=86400)
+    claim_lease_seconds: float = Field(default=120.0, gt=0, le=3600)
 
 
 class NOCASettings(_StrictModel):
@@ -134,11 +154,23 @@ class RaakaSettings(_StrictModel):
     auth: AuthSettings = Field(default_factory=AuthSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
+    relay: RelaySettings = Field(default_factory=RelaySettings)
     noca: NOCASettings = Field(default_factory=NOCASettings)
 
     @model_validator(mode="after")
     def validate_production_policy(self) -> RaakaSettings:
+        device_token = self.auth.bearer_token.get_secret_value() if self.auth.bearer_token else ""
+        relay_token = self.auth.muse_relay_token.get_secret_value() if self.auth.muse_relay_token else ""
+        if device_token and relay_token and device_token == relay_token:
+            raise ValueError("Muse relay token must differ from the device bearer token")
+        if self.llm.provider == "muse_relay" and len(relay_token) < 16:
+            raise ValueError(
+                "muse_relay provider requires a Muse relay token of at least 16 characters "
+                "(set RAAKA_AUTH__MUSE_RELAY_TOKEN)"
+            )
         if self.environment == "production":
+            if relay_token and len(relay_token) < 16:
+                raise ValueError("production Muse relay token must be at least 16 characters")
             if not self.server.tls_enabled or self.server.allow_insecure_dev:
                 raise ValueError("production environment requires TLS and allow_insecure_dev=false")
             if not self.auth.require_auth:
@@ -152,6 +184,7 @@ class RaakaSettings(_StrictModel):
         """Return safe diagnostics with all secrets redacted."""
         data = self.model_dump(mode="json")
         data["auth"]["bearer_token"] = "[configured]" if self.auth.bearer_token else None
+        data["auth"]["muse_relay_token"] = "[configured]" if self.auth.muse_relay_token else None
         data["llm"]["api_key"] = "[configured]" if self.llm.api_key else None
         return data
 
@@ -197,6 +230,9 @@ def load_settings(
     token_env = auth_section.get("bearer_token_env", "RAAKA_AUTH__BEARER_TOKEN")
     if "bearer_token" not in auth_section and env.get(token_env):
         auth_section["bearer_token"] = env[token_env]
+    relay_token_env = auth_section.get("muse_relay_token_env", "RAAKA_AUTH__MUSE_RELAY_TOKEN")
+    if "muse_relay_token" not in auth_section and env.get(relay_token_env):
+        auth_section["muse_relay_token"] = env[relay_token_env]
 
     llm_section = raw_data.setdefault("llm", {})
     key_env = llm_section.get("api_key_env", "RAAKA_LLM__API_KEY")

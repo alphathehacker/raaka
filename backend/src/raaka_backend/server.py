@@ -14,12 +14,13 @@ from pydantic import BaseModel, Field
 from . import PROTOCOL_VERSION, __version__
 from .agent_bridge import AgentBridge
 from .android_controller import AndroidControllerFoundation
-from .auth import extract_bearer_token, verify_bearer_token
+from .auth import extract_bearer_token, muse_relay_configured, verify_bearer_token, verify_muse_relay_token
 from .config import RaakaSettings, load_settings
 from .logging_setup import configure_logging, log_event
 from .noca_adapter import NOCAAdapterBoundary
 from .protocol import (
     ActionResultPayload,
+    AndroidActionType,
     ConnectionStatus,
     DeviceRegisteredPayload,
     DeviceRegisterPayload,
@@ -71,14 +72,38 @@ class RespondTaskRequest(BaseModel):
 
 class ProviderUpsertRequest(BaseModel):
     provider_id: str | None = Field(default=None, max_length=64)
-    kind: Literal["gemini", "openai", "nvidia_nim", "ollama", "custom_openai"]
-    model: str = Field(min_length=1, max_length=160)
+    kind: Literal["gemini", "openai", "nvidia_nim", "ollama", "custom_openai", "muse_relay"]
+    model: str = Field(default="muse", max_length=160)
     display_name: str | None = Field(default=None, max_length=80)
     base_url: str | None = Field(default=None, max_length=512)
     api_key: str | None = Field(default=None, max_length=512)
     clear_api_key: bool = False
     activate: bool = False
     validate_now: bool = False
+
+
+class RelayClaimRequest(BaseModel):
+    task_id: str | None = Field(default=None, max_length=128)
+
+
+class RelayActionRequest(BaseModel):
+    claim_id: str = Field(min_length=1, max_length=128)
+    action: AndroidActionType
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    state_id: str | None = Field(default=None, max_length=128)
+    timeout_ms: int | None = Field(default=None, ge=100, le=120_000)
+
+
+class RelayAskUserRequest(BaseModel):
+    claim_id: str = Field(min_length=1, max_length=128)
+    prompt: str = Field(min_length=1, max_length=1024)
+
+
+class RelayFinishRequest(BaseModel):
+    claim_id: str = Field(min_length=1, max_length=128)
+    status: Literal["succeeded", "failed"]
+    conclusion: str = Field(min_length=1, max_length=2048)
+    verified: bool = False
 
 
 def _http_error_envelope(code: ErrorCode, message: str, *, details: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -143,10 +168,16 @@ def create_app(
     app.state.noca_boundary = noca_boundary
     app.state.provider_manager = provider_manager
     app.state.agent_bridge = agent_bridge
+    app.state.muse_relay = agent_bridge.muse_relay
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-        code = ErrorCode.UNAUTHORIZED if exc.status_code == 401 else ErrorCode.INTERNAL_ERROR
+        code = {
+            401: ErrorCode.UNAUTHORIZED,
+            403: ErrorCode.POLICY_BLOCKED,
+            409: ErrorCode.STATE_STALE,
+            503: ErrorCode.NOT_IMPLEMENTED,
+        }.get(exc.status_code, ErrorCode.INTERNAL_ERROR)
         return JSONResponse(
             status_code=exc.status_code,
             content=_http_error_envelope(code, str(exc.detail)),
@@ -169,7 +200,15 @@ def create_app(
 
     @app.exception_handler(ProtocolError)
     async def protocol_exception_handler(_request: Request, exc: ProtocolError) -> JSONResponse:
-        status = 401 if exc.code == ErrorCode.UNAUTHORIZED else (409 if exc.code == ErrorCode.DEVICE_NOT_CONNECTED else 400)
+        status = {
+            ErrorCode.UNAUTHORIZED: 401,
+            ErrorCode.POLICY_BLOCKED: 403,
+            ErrorCode.SECURE_SCREEN: 403,
+            ErrorCode.DEVICE_NOT_CONNECTED: 409,
+            ErrorCode.STATE_STALE: 409,
+            ErrorCode.CONFIRMATION_REQUIRED: 409,
+            ErrorCode.NOT_IMPLEMENTED: 503,
+        }.get(exc.code, 400)
         return JSONResponse(
             status_code=status,
             content=_http_error_envelope(exc.code, exc.message, details=exc.details),
@@ -187,6 +226,17 @@ def create_app(
         token = extract_bearer_token(request.headers)
         if not verify_bearer_token(token, cfg.auth):
             raise HTTPException(status_code=401, detail="Invalid or missing bearer token.")
+
+    def _require_muse_relay_auth(request: Request) -> None:
+        # Separate Muse-side auth: the device bearer token must never pass here.
+        if not muse_relay_configured(cfg.auth):
+            raise HTTPException(
+                status_code=503,
+                detail="Muse relay token is not configured on the backend.",
+            )
+        token = extract_bearer_token(request.headers)
+        if not verify_muse_relay_token(token, cfg.auth):
+            raise HTTPException(status_code=401, detail="Invalid or missing Muse relay token.")
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -364,6 +414,76 @@ def create_app(
         data = await agent_bridge.stop_task(task_id, reason="api_stop_requested")
         return {"ok": True, "data": data}
 
+    @app.get("/api/v1/muse-relay/pending")
+    async def muse_relay_pending() -> dict[str, Any]:
+        # Non-secret pending flag only (no task ids/goals), for hook wake-up polls.
+        count = agent_bridge.muse_relay.pending_count()
+        return {"ok": True, "data": {"pending": count > 0, "pending_count": count}}
+
+    @app.post("/api/v1/muse-relay/claim")
+    async def muse_relay_claim(body: RelayClaimRequest, request: Request) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": await agent_bridge.muse_relay.claim(body.task_id)}
+
+    @app.get("/api/v1/muse-relay/tasks")
+    async def muse_relay_tasks(request: Request) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": {"tasks": agent_bridge.muse_relay.list_tasks()}}
+
+    @app.get("/api/v1/muse-relay/tasks/{task_id}/screen-state")
+    async def muse_relay_screen_state(
+        task_id: str, request: Request, claim_id: str, wait_seconds: float = 0.0
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.get_screen_state(
+            task_id, claim_id=claim_id, wait_seconds=wait_seconds
+        )
+        return {"ok": True, "data": data}
+
+    @app.post("/api/v1/muse-relay/tasks/{task_id}/actions")
+    async def muse_relay_post_action(
+        task_id: str, body: RelayActionRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.post_action(
+            task_id,
+            claim_id=body.claim_id,
+            action=body.action,
+            arguments=body.arguments,
+            state_id=body.state_id,
+            timeout_ms=body.timeout_ms,
+        )
+        return {"ok": True, "data": data}
+
+    @app.post("/api/v1/muse-relay/tasks/{task_id}/ask-user")
+    async def muse_relay_ask_user(
+        task_id: str, body: RelayAskUserRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.ask_user(
+            task_id, claim_id=body.claim_id, prompt=body.prompt
+        )
+        return {"ok": True, "data": data}
+
+    @app.post("/api/v1/muse-relay/tasks/{task_id}/finish")
+    async def muse_relay_finish(
+        task_id: str, body: RelayFinishRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.finish(
+            task_id,
+            claim_id=body.claim_id,
+            status=body.status,
+            conclusion=body.conclusion,
+            verified=body.verified,
+        )
+        return {"ok": True, "data": data}
+
+    @app.post("/api/v1/muse-relay/tasks/{task_id}/stop")
+    async def muse_relay_stop(task_id: str, request: Request) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": await agent_bridge.muse_relay.stop(task_id, reason="muse_stop_requested")}
+
     @app.websocket("/ws/device")
     async def device_websocket(websocket: WebSocket) -> None:
         token = extract_bearer_token(websocket.headers)
@@ -437,6 +557,7 @@ def create_app(
                 elif envelope.type == MessageType.SCREEN_STATE:
                     assert isinstance(payload, ScreenStatePayload)
                     sessions.update_screen_state(session.session_id, payload)
+                    agent_bridge.muse_relay.update_screen_state(session.session_id, payload)
                 elif envelope.type == MessageType.CONTROLLER_RESULT:
                     assert isinstance(payload, ActionResultPayload)
                     sessions.resolve_action_result(session.session_id, payload)
@@ -483,7 +604,12 @@ def create_app(
                 elif envelope.type == MessageType.TASK_CANCEL:
                     assert isinstance(payload, TaskCancelPayload)
                     if envelope.task_id:
-                        await agent_bridge.stop_task(envelope.task_id, reason=payload.reason)
+                        await agent_bridge.stop_task(envelope.task_id, reason=payload.reason, notify_device=False)
+                    # STOP ALL AUTOMATION / task.cancel stops every relay task
+                    # for this session immediately, claimed or not.
+                    await agent_bridge.muse_relay.stop_session_tasks(
+                        session.session_id, reason=payload.reason, notify_device=False
+                    )
                     cancelled_count = sessions.cancel_session_actions(session.session_id, payload.reason)
                     ack = make_envelope(
                         MessageType.TASK_CANCELLED,

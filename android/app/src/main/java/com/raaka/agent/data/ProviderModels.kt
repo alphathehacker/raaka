@@ -181,6 +181,22 @@ object ProviderSecurity {
             ),
         ),
         ProviderCatalogItem(
+            kind = "muse_relay",
+            displayName = "Muse (relay)",
+            defaultBaseUrl = "http://127.0.0.1:8443",
+            defaultModel = "muse",
+            apiFormat = "muse_relay",
+            supportsCustomEndpoint = true,
+            requiresApiKey = false,
+            suggestedModels = listOf("muse"),
+            defaultCapabilities = ProviderCapabilities(
+                imageInput = true,
+                toolCalling = true,
+                structuredOutput = true,
+                streaming = false,
+            ),
+        ),
+        ProviderCatalogItem(
             kind = "custom_openai",
             displayName = "Custom OpenAI-Compatible",
             defaultBaseUrl = "",

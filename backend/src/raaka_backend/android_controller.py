@@ -43,6 +43,7 @@ class AndroidControllerFoundation:
         task_id: str | None = None,
         timeout_ms: int | None = None,
         user_approved: bool = False,
+        action_id: str | None = None,
     ) -> ActionResultPayload:
         args = arguments or {}
         decision = classify_action(action, args)
@@ -55,7 +56,9 @@ class AndroidControllerFoundation:
                 details={"action": action.value},
             )
         request = ActionRequestPayload(
-            action_id=f"act-{uuid4().hex[:12]}",
+            # Callers may pre-generate the id so on-device approval can grant
+            # exactly this action (LocalSafetyGuard keys approval by action_id).
+            action_id=action_id or f"act-{uuid4().hex[:12]}",
             action=action,
             state_id=state_id,
             arguments=args,
