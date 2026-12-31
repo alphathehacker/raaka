@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -22,6 +23,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -34,6 +36,8 @@ fun SettingsScreen(
     currentConfig: RaakaConfig,
     activeProviderSummary: String,
     onOpenAiProviders: () -> Unit,
+    muteCompletionVoice: Boolean,
+    onMuteCompletionVoiceChange: (Boolean) -> Unit,
     onSave: (url: String, token: String, languageTag: String, speechRate: Float, speechVolume: Float) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -116,6 +120,26 @@ fun SettingsScreen(
             onValueChange = { speechVolume = it; savedNote = false },
             valueRange = 0.0f..1.0f,
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Mute completion voice", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "No voice announcement when a task finishes, fails or stops. " +
+                        "Approval prompts still speak. Applies immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = muteCompletionVoice,
+                onCheckedChange = onMuteCompletionVoiceChange,
+            )
+        }
 
         if (savedNote) {
             Text("Saved securely to Android Keystore.", color = MaterialTheme.colorScheme.secondary)

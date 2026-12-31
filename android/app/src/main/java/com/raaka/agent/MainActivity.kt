@@ -28,6 +28,7 @@ import com.raaka.agent.ui.PermissionsScreen
 import com.raaka.agent.ui.RaakaTheme
 import com.raaka.agent.ui.SettingsScreen
 import com.raaka.agent.ui.TaskHistoryScreen
+import com.raaka.agent.voice.CompletionVoicePolicy
 import com.raaka.agent.voice.VoiceLanguage
 
 private enum class RaakaDestination { HOME, SETTINGS, AI_PROVIDERS, PERMISSIONS, HISTORY }
@@ -88,6 +89,9 @@ class MainActivity : ComponentActivity() {
                     val notificationsGranted by notificationsGrantedState
                     val microphoneGranted by microphoneGrantedState
                     var lastSpokenTaskKey by remember { mutableStateOf<String?>(null) }
+                    var muteCompletionVoice by remember {
+                        mutableStateOf(app.settingsStore.load().muteCompletionVoice)
+                    }
 
                     // Mirror backend task lifecycle to voice UI & speak final/approval notices safely.
                     LaunchedEffect(
@@ -101,7 +105,7 @@ class MainActivity : ComponentActivity() {
                         app.voiceManager.syncFromTaskState(task.status, task.summary, awaiting)
                         val lang = voiceState.language
 
-                        if (awaiting) {
+                        if (awaiting && CompletionVoicePolicy.shouldSpeakApproval(muteCompletionVoice)) {
                             val key = "approval:${task.pendingApproval?.requestId}"
                             if (lastSpokenTaskKey != key) {
                                 lastSpokenTaskKey = key
@@ -112,12 +116,16 @@ class MainActivity : ComponentActivity() {
                                 }
                                 app.ttsManager.speak(msg, lang)
                             }
-                        } else if (task.status in setOf("succeeded", "failed", "stopped")) {
+                        } else if (task.status in CompletionVoicePolicy.COMPLETION_STATUSES) {
                             val text = task.conclusion?.takeIf { it.isNotBlank() } ?: task.summary
                             val key = "result:${task.taskId}:${task.status}"
                             if (text.isNotBlank() && lastSpokenTaskKey != key) {
+                                // Consume the key even when muted, so unmuting
+                                // later does not replay an old announcement.
                                 lastSpokenTaskKey = key
-                                app.ttsManager.speak(text, lang)
+                                if (CompletionVoicePolicy.shouldSpeakCompletion(muteCompletionVoice, task.status)) {
+                                    app.ttsManager.speak(text, lang)
+                                }
                             }
                         }
                     }
@@ -202,6 +210,12 @@ class MainActivity : ComponentActivity() {
                             }
                             SettingsScreen(
                                 currentConfig = app.settingsStore.load(),
+                                muteCompletionVoice = muteCompletionVoice,
+                                onMuteCompletionVoiceChange = { muted ->
+                                    muteCompletionVoice = muted
+                                    app.settingsStore.saveMuteCompletionVoice(muted)
+                                    if (muted) app.ttsManager.stopSpeaking()
+                                },
                                 activeProviderSummary = summary,
                                 onOpenAiProviders = { destination = RaakaDestination.AI_PROVIDERS },
                                 onSave = { url, token, language, rate, volume ->

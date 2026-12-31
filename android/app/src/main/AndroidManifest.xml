@@ -4,6 +4,8 @@
     <!-- Normal permissions for secure backend communication. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Partial wake lock only during an active task + short ready window. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Foreground service permissions required for user-approved MediaProjection (Phase 2). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

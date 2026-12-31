@@ -1,5 +1,6 @@
 package com.raaka.agent
 
+import com.raaka.agent.automation.CursorLabel
 import com.raaka.agent.automation.CursorMotion
 import com.raaka.agent.automation.CursorPoint
 import com.raaka.agent.automation.TapMethod
@@ -85,8 +86,8 @@ class CursorMotionTest {
             assertEquals(540f, path[i].x, 0.001f)
         }
         // Move duration is bounded so tasks stay snappy.
-        assertTrue(CursorMotion.moveDurationMs(from, from) in 180L..480L)
-        assertTrue(CursorMotion.moveDurationMs(CursorPoint(0f, 0f), CursorPoint(1080f, 2400f)) in 180L..480L)
+        assertTrue(CursorMotion.moveDurationMs(from, from) in 90L..200L)
+        assertTrue(CursorMotion.moveDurationMs(CursorPoint(0f, 0f), CursorPoint(1080f, 2400f)) in 90L..200L)
     }
 
     @Test
@@ -139,5 +140,79 @@ class CursorMotionTest {
         assertEquals("failed", CursorMotion.typingNextStep(false, alreadyRetried = true))
         // Cursor stays visible through a task, not 1.6s.
         assertTrue(CursorMotion.IDLE_HIDE_DELAY_MS >= 6_000L)
+    }
+
+    @Test
+    fun glideIsSnappyWith200msCap() {
+        val origin = CursorPoint(0f, 0f)
+        assertEquals(90L, CursorMotion.moveDurationMs(origin, origin))
+        assertTrue(CursorMotion.moveDurationMs(origin, CursorPoint(540f, 342f)) <= 150L)
+        assertEquals(200L, CursorMotion.moveDurationMs(origin, CursorPoint(1080f, 2400f)))
+    }
+
+    @Test
+    fun cursorStaysVisibleWhileTaskActive() {
+        // No short idle fade during a task; only the safety cap.
+        assertEquals(
+            CursorMotion.TASK_ACTIVE_SAFETY_HIDE_MS,
+            CursorMotion.hideDelayMs(taskActive = true),
+        )
+        assertEquals(
+            CursorMotion.TASK_ACTIVE_SAFETY_HIDE_MS,
+            CursorMotion.hideDelayMs(taskActive = true, requestedMs = 2_000L),
+        )
+        assertEquals(2_000L, CursorMotion.hideDelayMs(taskActive = false, requestedMs = 2_000L))
+        assertEquals(2_000L, CursorMotion.TASK_END_HIDE_DELAY_MS)
+    }
+
+    @Test
+    fun capsuleWindowTipLandsExactlyAtEdges() {
+        // 280x128dp window at density 3 = 840x384px, tip offset 420x252.
+        val placement = CursorMotion.windowPlacement(
+            CursorPoint(40f, 60f), 1080, 2400, 840, 384, 420f, 252f,
+        )
+        assertEquals(0, placement.windowX)
+        assertEquals(0, placement.windowY)
+        assertEquals(40f, placement.tipLocalX, 0.01f)
+        assertEquals(60f, placement.tipLocalY, 0.01f)
+        // Capsule centre clamped inside window even when tip is at edge.
+        assertEquals(104f, CursorMotion.capsuleCenterX(40f, 100f, 840, 4f), 0.01f)
+        assertEquals(736f, CursorMotion.capsuleCenterX(800f, 100f, 840, 4f), 0.01f)
+    }
+
+    @Test
+    fun statusLabelDerivation() {
+        assertEquals(
+            "Opening WhatsApp…",
+            CursorLabel.forAction("OPEN_APP", mapOf("package_name" to "com.whatsapp")),
+        )
+        assertEquals(
+            "Opening Instagram…",
+            CursorLabel.forAction("OPEN_APP", mapOf("package_name" to "com.instagram.android")),
+        )
+        assertEquals(
+            "Tapping Ask Meta AI or Search…",
+            CursorLabel.forAction("TAP_ELEMENT", mapOf("text" to "Ask Meta AI or Search")),
+        )
+        assertEquals(
+            "Tapping search bar inner layout…",
+            CursorLabel.forAction(
+                "TAP_ELEMENT",
+                mapOf("resource_id" to "com.whatsapp:id/search_bar_inner_layout"),
+            ),
+        )
+        // Typed text is never echoed into the capsule.
+        assertEquals(
+            "Typing…",
+            CursorLabel.forAction("TYPE_TEXT", mapOf("text" to "9989952149")),
+        )
+        assertEquals("Scrolling…", CursorLabel.forAction("SCROLL"))
+        assertEquals("Looking at screen…", CursorLabel.forAction("GET_ACCESSIBILITY_TREE"))
+        assertTrue(
+            CursorLabel.forAction(
+                "TAP_ELEMENT",
+                mapOf("text" to "A very long element label that keeps going and going"),
+            ).length <= CursorLabel.MAX_LABEL_CHARS,
+        )
     }
 }

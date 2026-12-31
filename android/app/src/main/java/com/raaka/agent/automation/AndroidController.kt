@@ -36,6 +36,12 @@ interface AccessibilityDriver {
     suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): TypeTextOutcome
     fun pressBack(): Boolean
     fun pressHome(): Boolean
+
+    /** Always-active cursor hook; default no-op for fakes. */
+    fun setCursorTaskActive(active: Boolean, label: String?) {}
+
+    /** Cheap foreground package for event-style polling; null if unknown. */
+    fun foregroundPackage(): String? = null
 }
 
 interface ScreenshotDriver {
@@ -69,6 +75,13 @@ class LiveAccessibilityDriver : AccessibilityDriver {
 
     override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): TypeTextOutcome =
         RaakaAccessibilityService.instance?.typeTextIntoNode(text, bounds, resourceId, hintText) ?: TypeTextOutcome(false)
+
+    override fun setCursorTaskActive(active: Boolean, label: String?) {
+        RaakaAccessibilityService.setCursorTaskActive(active, label)
+    }
+
+    override fun foregroundPackage(): String? =
+        RaakaAccessibilityService.instance?.foregroundPackage()
 
     override fun pressBack(): Boolean = RaakaAccessibilityService.instance?.pressBack() ?: false
     override fun pressHome(): Boolean = RaakaAccessibilityService.instance?.pressHome() ?: false
@@ -106,12 +119,29 @@ class AndroidController(
     private val apps: AppDriver,
     private val safetyGuard: LocalSafetyGuard,
     val stateTracker: StateTracker = StateTracker(),
-    private val postActionSettleMs: Long = 250L,
+    private val postActionSettleMs: Long = 90L, // v0.4.3: was 250ms; explicit-expectation verify retries below
 ) {
     suspend fun execute(request: ActionRequestPayload): ActionResultPayload {
         val startedAt = System.currentTimeMillis()
         fun elapsedMs(): Int = (System.currentTimeMillis() - startedAt).toInt().coerceAtLeast(0)
 
+        // Cursor stays visible through the whole task, label = this action.
+        runCatching {
+            accessibility.setCursorTaskActive(
+                true,
+                CursorLabel.forAction(
+                    request.action.name,
+                    mapOf(
+                        "package_name" to request.arguments.str("package_name"),
+                        "app_name" to request.arguments.str("app_name"),
+                        "text" to request.arguments.str("text"),
+                        "content_description" to request.arguments.str("content_description"),
+                        "hint_text" to request.arguments.str("hint_text"),
+                        "resource_id" to request.arguments.str("resource_id"),
+                    ),
+                ),
+            )
+        }
         return try {
             val timeoutMs = request.timeoutMs.toLong().coerceIn(100L, 120_000L)
             val result = withTimeoutOrNull(timeoutMs) {
@@ -396,7 +426,16 @@ class AndroidController(
                 },
             )
         }
-        settle()
+        // Event-style wait: poll cheap foreground package, return as soon as
+        // the app is foreground (fast launches verify in ~0-100ms instead of
+        // fixed settle; slow launches get up to ~1.5s instead of failing).
+        var waitedMs = 0L
+        while (waitedMs < 1_500L &&
+            !accessibility.foregroundPackage().equals(targetApp.packageName, ignoreCase = true)
+        ) {
+            delay(100L)
+            waitedMs += 100L
+        }
         val fresh = captureFreshState()
         val verified = fresh.state.packageName.equals(targetApp.packageName, ignoreCase = true)
         return ActionResultPayload(
@@ -795,7 +834,7 @@ class AndroidController(
         actionData: JsonObject,
     ): ActionResultPayload {
         settle()
-        val fresh = captureFreshState()
+        var fresh = captureFreshState()
         val hasExplicitExpectation = listOf(
             "expected_package",
             "expected_text",
@@ -805,7 +844,7 @@ class AndroidController(
             "expect_state_change",
         ).any { request.arguments.containsKey(it) }
 
-        val verification = if (hasExplicitExpectation) {
+        var verification = if (hasExplicitExpectation) {
             stateTracker.verifyExpectation(request.arguments, fresh, previous)
         } else {
             val changed = previous == null ||
@@ -823,6 +862,17 @@ class AndroidController(
                     "Action executed but screen appears unchanged; inspect current state before assuming success."
                 },
             )
+        }
+
+        // Slow UI transitions: only when an explicit expectation failed,
+        // re-capture up to twice (150ms apart) before reporting failure.
+        // Normal path pays nothing extra.
+        var verifyRetries = 0
+        while (hasExplicitExpectation && !verification.verified && verifyRetries < 2) {
+            delay(150L)
+            fresh = captureFreshState()
+            verification = stateTracker.verifyExpectation(request.arguments, fresh, previous)
+            verifyRetries++
         }
 
         val mergedData = buildJsonObject {

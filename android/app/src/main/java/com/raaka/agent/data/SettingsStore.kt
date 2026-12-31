@@ -13,6 +13,7 @@ data class RaakaConfig(
     val deviceId: String = "",
     val speechRate: Float = 1.0f,
     val speechVolume: Float = 1.0f,
+    val muteCompletionVoice: Boolean = false,
 )
 
 /**
@@ -50,6 +51,7 @@ class SettingsStore(context: Context) {
             deviceId = deviceId,
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.5f, 2.0f),
             speechVolume = prefs.getFloat(KEY_SPEECH_VOLUME, 1.0f).coerceIn(0.0f, 1.0f),
+            muteCompletionVoice = prefs.getBoolean(KEY_MUTE_COMPLETION_VOICE, false),
         )
     }
 
@@ -73,6 +75,10 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveMuteCompletionVoice(muted: Boolean) {
+        prefs.edit().putBoolean(KEY_MUTE_COMPLETION_VOICE, muted).apply()
+    }
+
     companion object {
         private const val PREFS_FILE = "raaka_secure_settings"
         private const val KEY_BACKEND_URL = "backend_url"
@@ -81,6 +87,7 @@ class SettingsStore(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_SPEECH_RATE = "speech_rate"
         private const val KEY_SPEECH_VOLUME = "speech_volume"
+        private const val KEY_MUTE_COMPLETION_VOICE = "mute_completion_voice"
         private const val DEFAULT_BACKEND_URL = "wss://127.0.0.1:8443/ws/device"
     }
 }

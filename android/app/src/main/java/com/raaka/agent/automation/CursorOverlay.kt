@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
@@ -51,8 +53,30 @@ data class TapNodeFlags(
  * small window and is hidden for the exact moment of every gesture.
  */
 object CursorMotion {
-    /** Idle time before the cursor fades; long enough to stay visible through a task. */
+    /** Legacy idle fade when no task is running. */
     const val IDLE_HIDE_DELAY_MS = 6_000L
+
+    /** Fade delay after a task finishes or is stopped (v0.4.3). */
+    const val TASK_END_HIDE_DELAY_MS = 2_000L
+
+    /**
+     * Safety cap while a task is active: cursor stays visible through the
+     * whole task, but if no action arrives for this long (e.g. terminal
+     * status never reaches the phone) it fades instead of sticking forever.
+     * Every action/label refresh re-arms this timer.
+     */
+    const val TASK_ACTIVE_SAFETY_HIDE_MS = 90_000L
+
+    /** Hide delay to use: never the short idle fade while a task runs. */
+    fun hideDelayMs(taskActive: Boolean, requestedMs: Long = IDLE_HIDE_DELAY_MS): Long =
+        if (taskActive) TASK_ACTIVE_SAFETY_HIDE_MS else requestedMs
+
+    /** Capsule centre clamped inside the window; arrow tip stays exact. */
+    fun capsuleCenterX(tipLocalX: Float, capsuleHalfWidthPx: Float, windowWidthPx: Int, marginPx: Float): Float {
+        val min = capsuleHalfWidthPx + marginPx
+        val max = (windowWidthPx - capsuleHalfWidthPx - marginPx).coerceAtLeast(min)
+        return tipLocalX.coerceIn(min, max)
+    }
 
     fun easeInOut(t: Float): Float {
         val c = t.coerceIn(0f, 1f)
@@ -92,9 +116,13 @@ object CursorMotion {
         )
     }
 
+    /**
+     * Glide duration (v0.4.3 speed): snappy, ~200ms cap like OpenDive.
+     * Short hops ~90ms, full-screen ~200ms (was 180-480ms).
+     */
     fun moveDurationMs(from: CursorPoint, to: CursorPoint): Long {
         val dist = hypot(to.x - from.x, to.y - from.y)
-        return (160f + dist * 0.22f).toLong().coerceIn(180L, 480L)
+        return (90f + dist * 0.08f).toLong().coerceIn(90L, 200L)
     }
 
     fun shouldGestureFallback(clickAccepted: Boolean, hasValidBounds: Boolean): Boolean =
@@ -127,6 +155,28 @@ object CursorMotion {
         )
     }
 
+    /** Rectangular-window variant (capsule window is wider than tall). */
+    fun windowPlacement(
+        target: CursorPoint,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        windowWidthPx: Int,
+        windowHeightPx: Int,
+        tipOffsetX: Float,
+        tipOffsetY: Float,
+    ): CursorWindowPlacement {
+        val maxX = (screenWidthPx - windowWidthPx).coerceAtLeast(0)
+        val maxY = (screenHeightPx - windowHeightPx).coerceAtLeast(0)
+        val wx = (target.x - tipOffsetX).roundToInt().coerceIn(0, maxX)
+        val wy = (target.y - tipOffsetY).roundToInt().coerceIn(0, maxY)
+        return CursorWindowPlacement(
+            windowX = wx,
+            windowY = wy,
+            tipLocalX = target.x - wx,
+            tipLocalY = target.y - wy,
+        )
+    }
+
     /**
      * Clickable-ancestor rule: given flags for [target, parent, grandparent, ...],
      * pick the first enabled, non-password clickable node. -1 when none (gesture
@@ -147,6 +197,69 @@ object CursorMotion {
         setTextAccepted -> "done"
         !alreadyRetried -> "refocus_and_set_text"
         else -> "failed"
+    }
+}
+
+/**
+ * Pure status-capsule label derivation from an action + its string arguments.
+ * Short, human, never echoes typed text (could be sensitive).
+ */
+object CursorLabel {
+    const val MAX_LABEL_CHARS = 34
+
+    private val knownApps = mapOf(
+        "com.whatsapp" to "WhatsApp",
+        "com.instagram.android" to "Instagram",
+        "com.openai.chatgpt" to "ChatGPT",
+        "com.google.android.youtube" to "YouTube",
+        "com.google.android.gm" to "Gmail",
+        "com.android.chrome" to "Chrome",
+        "com.google.android.apps.maps" to "Maps",
+        "org.telegram.messenger" to "Telegram",
+        "com.facebook.katana" to "Facebook",
+        "com.twitter.android" to "X",
+        "com.spotify.music" to "Spotify",
+        "com.amazon.mShop.android.shopping" to "Amazon",
+        "com.flipkart.android" to "Flipkart",
+        "in.amazon.mShop.android.shopping" to "Amazon",
+    )
+
+    fun appDisplayName(packageName: String?): String {
+        val pkg = packageName?.trim().orEmpty()
+        if (pkg.isEmpty()) return "app"
+        knownApps[pkg]?.let { return it }
+        val last = pkg.substringAfterLast('.').replace('_', ' ').trim()
+        return if (last.isEmpty()) "app" else last.replaceFirstChar { it.uppercase() }
+    }
+
+    fun truncate(label: String): String {
+        val clean = label.replace(Regex("\\s+"), " ").trim()
+        return if (clean.length <= MAX_LABEL_CHARS) clean
+        else clean.take(MAX_LABEL_CHARS - 1).trimEnd() + "…"
+    }
+
+    fun forAction(actionName: String, args: Map<String, String?> = emptyMap()): String {
+        val label = when (actionName.uppercase()) {
+            "OPEN_APP" -> "Opening ${appDisplayName(args["package_name"] ?: args["app_name"])}…"
+            "TAP_ELEMENT" -> {
+                val target = listOf(args["text"], args["content_description"], args["hint_text"])
+                    .firstOrNull { !it.isNullOrBlank() }?.trim()
+                    ?: args["resource_id"]?.substringAfterLast('/')?.replace('_', ' ')?.trim()
+                if (target.isNullOrBlank()) "Tapping…" else "Tapping $target…"
+            }
+            "TAP_COORDINATES" -> "Tapping…"
+            "TYPE_TEXT" -> "Typing…"
+            "SWIPE" -> "Swiping…"
+            "SCROLL" -> "Scrolling…"
+            "PRESS_BACK" -> "Going back…"
+            "PRESS_HOME" -> "Going home…"
+            "WAIT" -> "Waiting…"
+            "GET_SCREEN_STATE", "GET_ACCESSIBILITY_TREE", "VERIFY_SCREEN_STATE" -> "Looking at screen…"
+            "CAPTURE_SCREENSHOT" -> "Capturing screen…"
+            "LIST_INSTALLED_APPS" -> "Finding apps…"
+            else -> "Working…"
+        }
+        return truncate(label)
     }
 }
 
@@ -196,7 +309,9 @@ data class TypeTextOutcome(
 
 /**
  * Visible mouse-style cursor in a SMALL accessibility overlay window
- * (TYPE_ACCESSIBILITY_OVERLAY, ~96dp, positioned by LayoutParams x/y).
+ * (TYPE_ACCESSIBILITY_OVERLAY, 280x128dp with status capsule, LayoutParams x/y).
+ * v0.4.3: stays visible through the whole task while [taskActive]; fades
+ * ~2s after task finish/STOP (90s inactivity safety cap).
  * Never full-screen, never touchable/focusable, hidden from the a11y tree,
  * and hidden (window alpha 0) during every dispatched gesture so Android
  * anti-tapjacking cannot cancel the gesture.
@@ -218,8 +333,28 @@ class CursorOverlay(private val context: Context) {
     var isAttached: Boolean = false
         private set
 
+    /** True while a task is running: no idle fade, cursor always visible. */
+    @Volatile
+    var taskActive: Boolean = false
+        private set
+
+    @Volatile
+    var statusLabel: String = ""
+        private set
+
+    /**
+     * Ready state (v0.4.3 clarified): after a task the cursor/session does
+     * NOT end — cursor stays visible dimmer with "Ready" label so the next
+     * instruction runs immediately. Only manual disconnect/kill/interrupt
+     * (hideNow/detach) removes it.
+     */
+    @Volatile
+    var readyState: Boolean = false
+        private set
+
     private val density: Float get() = context.resources.displayMetrics.density
-    private val windowSizePx: Int get() = (WINDOW_DP * density).roundToInt()
+    private val windowWidthPx: Int get() = (WINDOW_WIDTH_DP * density).roundToInt()
+    private val windowHeightPx: Int get() = (WINDOW_HEIGHT_DP * density).roundToInt()
     private val tipOffsetX: Float get() = TIP_X_DP * density
     private val tipOffsetY: Float get() = TIP_Y_DP * density
 
@@ -227,8 +362,9 @@ class CursorOverlay(private val context: Context) {
         var tipLocal: CursorPoint? = null
         var pulseRadius: Float = 0f
         var pulseAlpha: Int = 0
+        var label: String = ""
 
-        private val d = resources.displayMetrics.density
+        val d: Float = resources.displayMetrics.density
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(0, 122, 255)
             style = Paint.Style.FILL
@@ -260,6 +396,17 @@ class CursorOverlay(private val context: Context) {
             style = Paint.Style.STROKE
             strokeWidth = 2f * d
         }
+        val capsulePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(225, 17, 24, 39)
+            style = Paint.Style.FILL
+            setShadowLayer(4f * d, 0f, 2f * d, Color.argb(120, 0, 0, 0))
+        }
+        val capsuleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 13f * d
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
 
         override fun onDraw(canvas: Canvas) {
             val p = tipLocal ?: return
@@ -267,6 +414,7 @@ class CursorOverlay(private val context: Context) {
                 pulsePaint.alpha = pulseAlpha
                 canvas.drawCircle(p.x, p.y, pulseRadius, pulsePaint)
             }
+            drawCapsule(canvas, p)
             // Status dot above the tip (agent-active indicator).
             val dotY = p.y - 22f * d
             if (dotY > 8f * d) {
@@ -291,6 +439,23 @@ class CursorOverlay(private val context: Context) {
         }
     }
 
+    private fun CursorView.drawCapsule(canvas: Canvas, tip: CursorPoint) {
+        val text = label.trim()
+        if (text.isEmpty()) return
+        val padX = 12f * d
+        val capsuleH = 30f * d
+        val textW = capsuleTextPaint.measureText(text)
+        val capsuleW = (textW + padX * 2).coerceAtMost(width - 8f * d)
+        val centerX = CursorMotion.capsuleCenterX(tip.x, capsuleW / 2f, width, 4f * d)
+        var bottom = tip.y - 16f * d
+        if (bottom - capsuleH < 2f * d) bottom = tip.y + 52f * d + capsuleH
+        val rect = RectF(centerX - capsuleW / 2f, bottom - capsuleH, centerX + capsuleW / 2f, bottom)
+        canvas.drawRoundRect(rect, capsuleH / 2f, capsuleH / 2f, capsulePaint)
+        val fm = capsuleTextPaint.fontMetrics
+        val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(text, centerX, baseline, capsuleTextPaint)
+    }
+
     /** Attach the small overlay window if needed. Main thread only. */
     private fun ensureAttached(): Boolean {
         if (cursorView != null) return true
@@ -299,10 +464,11 @@ class CursorOverlay(private val context: Context) {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             isClickable = false
             isFocusable = false
+            label = statusLabel
         }
         val params = WindowManager.LayoutParams(
-            windowSizePx,
-            windowSizePx,
+            windowWidthPx,
+            windowHeightPx,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -339,7 +505,7 @@ class CursorOverlay(private val context: Context) {
         val view = cursorView ?: return
         val params = layoutParams ?: return
         val (sw, sh) = screenSize()
-        val placement = CursorMotion.windowPlacement(target, sw, sh, windowSizePx, tipOffsetX, tipOffsetY)
+        val placement = CursorMotion.windowPlacement(target, sw, sh, windowWidthPx, windowHeightPx, tipOffsetX, tipOffsetY)
         params.x = placement.windowX
         params.y = placement.windowY
         view.tipLocal = CursorPoint(placement.tipLocalX, placement.tipLocalY)
@@ -350,6 +516,7 @@ class CursorOverlay(private val context: Context) {
     /** Show cursor and glide window to [target]. Returns overlay-attached. Cancellable. */
     suspend fun moveTo(target: CursorPoint, durationMs: Long? = null): Boolean =
         withContext(Dispatchers.Main) {
+            readyState = false
             cancelPendingHide()
             if (!ensureAttached()) return@withContext false
             val view = cursorView ?: return@withContext false
@@ -363,6 +530,9 @@ class CursorOverlay(private val context: Context) {
                 animateValue(duration) { t -> placeAt(CursorMotion.interpolate(from, target, t)) }
             }
             placeAt(target)
+            view.label = statusLabel
+            view.invalidate()
+            if (taskActive) armSafetyHide()
             true
         }
 
@@ -423,7 +593,7 @@ class CursorOverlay(private val context: Context) {
             cursorView?.alpha = 0f
         }
         // Let the window manager apply the alpha before injecting the gesture.
-        delay(60L)
+        delay(25L) // minimal alpha-apply settle (was 60ms)
         try {
             return block()
         } finally {
@@ -435,17 +605,103 @@ class CursorOverlay(private val context: Context) {
         }
     }
 
+    /**
+     * Mark task running/finished. While active the cursor stays visible
+     * (label shown, no idle fade; only the 90s inactivity safety cap).
+     * On finish/STOP it fades after ~2s.
+     */
+    fun setTaskActive(active: Boolean, label: String? = null) {
+        mainHandler.post {
+            taskActive = active
+            if (!label.isNullOrBlank()) statusLabel = CursorLabel.truncate(label)
+            if (active) {
+                readyState = false
+                cancelPendingHide()
+                if (ensureAttached()) {
+                    setWindowAlpha(1f)
+                    cursorView?.alpha = 1f
+                    cursorView?.label = statusLabel
+                    val target = position ?: run {
+                        val (sw, sh) = screenSize()
+                        CursorPoint(sw / 2f, sh / 2f).also { position = it }
+                    }
+                    placeAt(target)
+                    cursorView?.invalidate()
+                }
+                armSafetyHide()
+            } else {
+                // Stay awake/ready: show result label briefly, then dim
+                // "Ready" cursor stays visible for the next instruction.
+                readyState = true
+                cancelPendingHide()
+                if (ensureAttached()) {
+                    setWindowAlpha(1f)
+                    cursorView?.alpha = 1f
+                    cursorView?.label = statusLabel
+                    position?.let { placeAt(it) }
+                    cursorView?.invalidate()
+                }
+                val runnable = Runnable {
+                    if (!taskActive && readyState) {
+                        statusLabel = "Ready"
+                        cursorView?.label = statusLabel
+                        setWindowAlpha(READY_ALPHA)
+                        cursorView?.alpha = READY_ALPHA
+                        cursorView?.invalidate()
+                    }
+                }
+                hideRunnable = runnable
+                mainHandler.postDelayed(runnable, CursorMotion.TASK_END_HIDE_DELAY_MS)
+            }
+        }
+    }
+
+    /** Update capsule text without changing task state. */
+    fun setStatusLabel(label: String) {
+        mainHandler.post {
+            statusLabel = CursorLabel.truncate(label)
+            cursorView?.label = statusLabel
+            cursorView?.invalidate()
+            if (taskActive) armSafetyHide()
+        }
+    }
+
+    private fun armSafetyHide() {
+        cancelPendingHide()
+        val runnable = Runnable {
+            // Inactivity safety: terminal status never arrived. Drop to
+            // dim Ready state instead of disappearing / sticking bright.
+            taskActive = false
+            readyState = true
+            statusLabel = "Ready"
+            cursorView?.label = statusLabel
+            setWindowAlpha(READY_ALPHA)
+            cursorView?.alpha = READY_ALPHA
+            cursorView?.invalidate()
+        }
+        hideRunnable = runnable
+        mainHandler.postDelayed(runnable, CursorMotion.TASK_ACTIVE_SAFETY_HIDE_MS)
+    }
+
     fun scheduleHide(delayMs: Long = CursorMotion.IDLE_HIDE_DELAY_MS) {
         mainHandler.post {
+            if (taskActive) {
+                // Always-active during a task: no short idle fade.
+                armSafetyHide()
+                return@post
+            }
+            if (readyState) return@post // Ready cursor stays visible.
             cancelPendingHide()
             val runnable = Runnable { fadeOut() }
             hideRunnable = runnable
-            mainHandler.postDelayed(runnable, delayMs)
+            mainHandler.postDelayed(runnable, CursorMotion.hideDelayMs(false, delayMs))
         }
     }
 
     fun hideNow() {
         mainHandler.post {
+            taskActive = false
+            readyState = false
             cancelPendingHide()
             animator?.cancel()
             animator = null
@@ -458,6 +714,8 @@ class CursorOverlay(private val context: Context) {
 
     fun detach() {
         mainHandler.post {
+            taskActive = false
+            readyState = false
             cancelPendingHide()
             animator?.cancel()
             animator = null
@@ -518,8 +776,10 @@ class CursorOverlay(private val context: Context) {
     }
 
     companion object {
-        const val WINDOW_DP = 96f
-        const val TIP_X_DP = 48f
-        const val TIP_Y_DP = 40f
+        const val WINDOW_WIDTH_DP = 280f
+        const val WINDOW_HEIGHT_DP = 128f
+        const val TIP_X_DP = 140f
+        const val TIP_Y_DP = 84f
+        const val READY_ALPHA = 0.55f
     }
 }

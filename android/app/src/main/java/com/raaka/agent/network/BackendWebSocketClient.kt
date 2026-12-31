@@ -2,6 +2,7 @@ package com.raaka.agent.network
 
 import android.os.Build
 import com.raaka.agent.BuildConfig
+import com.raaka.agent.automation.RaakaAccessibilityService
 import com.raaka.agent.data.ActionRequestPayload
 import com.raaka.agent.data.ConnectionStatus
 import com.raaka.agent.data.DeviceCapabilities
@@ -232,7 +233,8 @@ class BackendWebSocketClient(
         if (manualDisconnect.get()) return
         reconnectJob?.cancel()
         val attempt = reconnectAttempt.incrementAndGet().coerceAtMost(6)
-        val delayMs = (1_000L shl (attempt - 1)).coerceAtMost(30_000L)
+        // Fast reconnect (stay-ready): 500ms, 1s, 2s, 4s, 8s, cap 10s.
+        val delayMs = (500L shl (attempt - 1)).coerceAtMost(10_000L)
         reconnectJob = scope.launch {
             delay(delayMs)
             if (!manualDisconnect.get()) {
@@ -272,6 +274,7 @@ class BackendWebSocketClient(
             sessionId = _state.value.sessionId,
             taskId = taskId,
         )
+        RaakaAccessibilityService.setCursorTaskActive(true, "Working…")
         ws.send(RaakaJson.encodeToString(envelope))
     }
 
@@ -357,6 +360,7 @@ class BackendWebSocketClient(
     }
 
     fun disconnect() {
+        RaakaAccessibilityService.hideCursor()
         manualDisconnect.set(true)
         reconnectJob?.cancel()
         reconnectJob = null
@@ -398,6 +402,16 @@ class BackendWebSocketClient(
                 _state.value = _state.value.copy(
                     task = applyTaskStatus(_state.value.task, envelope.taskId, payload),
                 )
+                // Always-active cursor follows task lifecycle.
+                when (payload.status) {
+                    "succeeded" -> RaakaAccessibilityService.setCursorTaskActive(false, "Done")
+                    "failed" -> RaakaAccessibilityService.setCursorTaskActive(false, "Failed")
+                    "stopped", "cancelled" -> RaakaAccessibilityService.setCursorTaskActive(false, "Stopped")
+                    else -> RaakaAccessibilityService.setCursorTaskActive(
+                        true,
+                        payload.summary.ifBlank { "Working…" },
+                    )
+                }
             }
 
             MessageType.TASK_PLAN -> {
@@ -435,6 +449,10 @@ class BackendWebSocketClient(
 
             MessageType.TASK_RESULT -> {
                 val payload = RaakaJson.decodeFromJsonElement<TaskResultPayload>(envelope.payload)
+                RaakaAccessibilityService.setCursorTaskActive(
+                    false,
+                    if (payload.status == "succeeded") "Done" else "Finished",
+                )
                 val prev = _state.value.task
                 val resolvedTaskId = envelope.taskId ?: prev.taskId ?: "task-unknown"
                 val finalSteps = if (payload.verified) {
@@ -473,6 +491,7 @@ class BackendWebSocketClient(
             }
 
             MessageType.TASK_CANCELLED -> {
+                RaakaAccessibilityService.setCursorTaskActive(false, "Stopped")
                 val prev = _state.value.task
                 val resolvedTaskId = envelope.taskId ?: prev.taskId ?: "task-cancelled"
                 _state.value = _state.value.copy(
@@ -525,6 +544,7 @@ class BackendWebSocketClient(
             }
 
             MessageType.TASK_CANCEL -> {
+                RaakaAccessibilityService.setCursorTaskActive(false, "Stopped")
                 activeActionJobs.values.forEach { it.cancel() }
                 activeActionJobs.clear()
                 _state.value = _state.value.copy(lastActionSummary = "Cancelled by request")

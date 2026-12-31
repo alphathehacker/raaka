@@ -7,6 +7,9 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -84,6 +87,10 @@ class RaakaAccessibilityService : AccessibilityService() {
     /** Visible mouse cursor overlay; created lazily, detached on destroy. */
     private val cursor: CursorOverlay by lazy { CursorOverlay(this) }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeReleaseRunnable: Runnable? = null
+
     @Volatile
     private var lastActivityName: String? = null
 
@@ -108,6 +115,8 @@ class RaakaAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        wakeReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         cursor.detach()
         if (instance === this) {
             instance = null
@@ -241,7 +250,7 @@ class RaakaAccessibilityService : AccessibilityService() {
             // cannot cancel it. This focuses fields ignoring ACTION_CLICK.
             cursor.pulse()
             val gestureOk = cursor.withHiddenForGesture {
-                tapCoordinatesGesture(center!!.x, center.y, 120L)
+                tapCoordinatesGesture(center!!.x, center.y, 90L)
             }
             if (gestureOk && focusNode != null &&
                 CursorMotion.shouldAttemptFocus(focusNode.isEditable, focusNode.isPassword)
@@ -260,7 +269,7 @@ class RaakaAccessibilityService : AccessibilityService() {
                 gestureOk,
             )
         } catch (cancel: CancellationException) {
-            cursor.hideNow()
+            cursor.setTaskActive(false, "Stopped")
             throw cancel
         } finally {
             toRelease.forEach { if (it !== root) safeRecycle(it) }
@@ -361,7 +370,7 @@ class RaakaAccessibilityService : AccessibilityService() {
                 targetFound = true,
             )
         } catch (cancel: CancellationException) {
-            cursor.hideNow()
+            cursor.setTaskActive(false, "Stopped")
             throw cancel
         } finally {
             toRelease.forEach { if (it !== root) safeRecycle(it) }
@@ -423,6 +432,41 @@ class RaakaAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Always-active cursor + stay-awake: visible through the task, then dim
+     * Ready state (session stays connected for the next instruction).
+     * Partial wake lock held during the task and a 2-minute ready window,
+     * then released (battery); cursor/connection remain.
+     */
+    fun setCursorTaskActive(active: Boolean, label: String? = null) {
+        cursor.setTaskActive(active, label)
+        if (active) {
+            wakeReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            wakeReleaseRunnable = null
+            runCatching {
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                val lock = wakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "raaka:task",
+                ).apply { setReferenceCounted(false) }.also { wakeLock = it }
+                if (!lock.isHeld) lock.acquire(10 * 60 * 1000L)
+            }
+        } else {
+            val runnable = Runnable {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            }
+            wakeReleaseRunnable = runnable
+            mainHandler.postDelayed(runnable, 2 * 60 * 1000L)
+        }
+    }
+
+    /** Cheap foreground package read (no full tree capture) for polling. */
+    fun foregroundPackage(): String? =
+        rootInActiveWindow?.let { root ->
+            val pkg = root.packageName?.toString()
+            safeRecycle(root)
+            pkg
+        }
+
     fun pressBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun pressHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
@@ -440,7 +484,7 @@ class RaakaAccessibilityService : AccessibilityService() {
             cursor.scheduleHide()
             return GestureOutcome(ok, overlayAttached = overlayAttached, gestureCompleted = ok)
         } catch (cancel: CancellationException) {
-            cursor.hideNow()
+            cursor.setTaskActive(false, "Stopped")
             throw cancel
         }
     }
@@ -482,7 +526,7 @@ class RaakaAccessibilityService : AccessibilityService() {
             cursor.scheduleHide()
             return GestureOutcome(ok, overlayAttached = overlayAttached, gestureCompleted = ok)
         } catch (cancel: CancellationException) {
-            cursor.hideNow()
+            cursor.setTaskActive(false, "Stopped")
             throw cancel
         }
     }
@@ -608,5 +652,15 @@ class RaakaAccessibilityService : AccessibilityService() {
         val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
 
         fun isRunning(): Boolean = instance != null
+
+        /** Lifecycle hook for backend task status/result/cancel messages. */
+        fun setCursorTaskActive(active: Boolean, label: String? = null) {
+            instance?.setCursorTaskActive(active, label)
+        }
+
+        /** Manual disconnect/kill switch: remove ready cursor entirely. */
+        fun hideCursor() {
+            instance?.cursor?.hideNow()
+        }
     }
 }

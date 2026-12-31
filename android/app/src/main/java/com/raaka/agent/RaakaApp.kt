@@ -131,6 +131,7 @@ class RaakaApp : Application() {
         safetyGuard.engageKillSwitch()
         voiceManager.cancelSession("Kill switch engaged — voice stopped.")
         ttsManager.stopSpeaking()
+        RaakaAccessibilityService.hideCursor()
         backendClient.cancelAllActiveActions("kill_switch_engaged")
     }
 
