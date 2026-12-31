@@ -439,3 +439,162 @@ def test_relay_token_must_differ_from_device_token():
     assert cfg.llm.model == "muse"
     assert cfg.redacted_summary()["auth"]["muse_relay_token"] == "[configured]"
     assert "relay-token" not in json.dumps(cfg.redacted_summary())
+
+
+def _register_only(ws, *, device_id: str = "android-device-001") -> str:
+    register_msg = json.loads((FIXTURES_DIR / "device_register.json").read_text(encoding="utf-8"))
+    register_msg["device_id"] = device_id
+    register_msg["payload"]["device_id"] = device_id
+    ws.send_json(register_msg)
+    reg_env, reg_payload = parse_envelope(ws.receive_text())
+    assert reg_env.type == MessageType.DEVICE_REGISTERED
+    return reg_payload.session_id
+
+
+def _dispatch_in_thread(client: TestClient, body: dict) -> dict:
+    """POST dispatch while the fake device answers on the main test thread."""
+    import threading
+
+    result: dict = {}
+
+    def _post() -> None:
+        resp = client.post("/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json=body)
+        result["status_code"] = resp.status_code
+        result["json"] = resp.json()
+
+    thread = threading.Thread(target=_post, daemon=True)
+    thread.start()
+    return {"thread": thread, "result": result}
+
+
+def test_muse_dispatch_auth_and_no_device(dev_settings):
+    app = create_app(_settings(dev_settings))
+    with TestClient(app) as client:
+        _activate_muse(client)
+        body = {"goal": "Open Settings"}
+        # Device token and missing token are rejected; only relay auth passes.
+        assert client.post("/api/v1/muse-relay/dispatch", headers=DEVICE_HEADERS, json=body).status_code == 401
+        assert client.post("/api/v1/muse-relay/dispatch", json=body).status_code == 401
+        # Relay auth but no phone connected -> clear 409, no task created.
+        resp = client.post("/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json=body)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["error"]["code"] == "DEVICE_NOT_CONNECTED"
+        assert "not connected" in resp.json()["error"]["message"]
+        # Explicit unknown session/device also 409.
+        resp = client.post(
+            "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS,
+            json={"goal": "Open Settings", "session_id": "sess-missing"},
+        )
+        assert resp.status_code == 409
+        resp = client.post(
+            "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS,
+            json={"goal": "Open Settings", "device_id": "no-such-device"},
+        )
+        assert resp.status_code == 409
+        # Empty / whitespace goals rejected before any device work.
+        assert client.post(
+            "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json={"goal": ""}
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json={"goal": "   "}
+        ).status_code == 400
+        assert client.get("/api/v1/muse-relay/pending").json()["data"]["pending"] is False
+
+
+def test_muse_dispatch_fake_device_end_to_end(dev_settings):
+    app = create_app(_settings(dev_settings))
+    with TestClient(app) as client:
+        _activate_muse(client)
+        with client.websocket_connect("/ws/device", headers=DEVICE_HEADERS) as ws:
+            session_id = _register_only(ws)
+            pending = _dispatch_in_thread(client, {"goal": "Open Settings and check Wi-Fi"})
+
+            # Phone is told what Muse is doing: goal as summary, running status.
+            status_env, status_payload = parse_envelope(ws.receive_text())
+            assert status_env.type == MessageType.TASK_STATUS
+            assert status_payload.status == "running"
+            assert status_payload.reason == "muse_dispatch"
+            assert status_payload.summary == "Open Settings and check Wi-Fi"
+            task_id = status_env.task_id
+            assert task_id
+
+            # Initial observation, then dispatch returns already claimed.
+            action_env, action_payload = parse_envelope(ws.receive_text())
+            assert action_env.type == MessageType.CONTROLLER_ACTION
+            assert action_payload.action == AndroidActionType.GET_ACCESSIBILITY_TREE
+            _send_result(
+                ws, action_payload.action_id, action_payload.action, _screen("state-1"),
+                data={"nodes": [{"id": "@e1", "text": "Settings"}], "node_count": 1},
+                session_id=session_id, task_id=task_id,
+            )
+            pending["thread"].join(timeout=15)
+            assert not pending["thread"].is_alive()
+            assert pending["result"]["status_code"] == 200, pending["result"]
+            data = pending["result"]["json"]["data"]
+            assert data["task_id"] == task_id
+            assert data["origin"] == "muse_dispatch"
+            assert data["goal"] == "Open Settings and check Wi-Fi"
+            assert data["status"] == "claimed"
+            assert data["claim_id"]
+            assert data["screen_state"]["state_id"] == "state-1"
+            assert client.get("/api/v1/muse-relay/pending").json()["data"]["pending"] is False
+
+            # One active task per session guard still applies to dispatch.
+            resp = client.post(
+                "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json={"goal": "Another task"}
+            )
+            assert resp.status_code == 400
+            assert "active Muse relay task" in resp.json()["error"]["message"]
+
+            finished = client.post(
+                f"/api/v1/muse-relay/tasks/{task_id}/finish",
+                headers=RELAY_HEADERS,
+                json={
+                    "claim_id": data["claim_id"],
+                    "status": "succeeded",
+                    "conclusion": "Done.",
+                    "verified": True,
+                },
+            )
+            assert finished.status_code == 200, finished.text
+            result_env, _ = parse_envelope(ws.receive_text())
+            assert result_env.type == MessageType.TASK_RESULT
+
+
+def test_muse_dispatch_multiple_devices_requires_device_id(dev_settings):
+    app = create_app(_settings(dev_settings))
+    with TestClient(app) as client:
+        _activate_muse(client)
+        with client.websocket_connect("/ws/device", headers=DEVICE_HEADERS) as ws1:
+            _register_only(ws1, device_id="android-device-001")
+            with client.websocket_connect("/ws/device", headers=DEVICE_HEADERS) as ws2:
+                session2 = _register_only(ws2, device_id="android-device-002")
+
+                resp = client.post(
+                    "/api/v1/muse-relay/dispatch", headers=RELAY_HEADERS, json={"goal": "Open Clock"}
+                )
+                assert resp.status_code == 400, resp.text
+                message = resp.json()["error"]["message"]
+                assert "android-device-001" in message
+                assert "android-device-002" in message
+
+                pending = _dispatch_in_thread(
+                    client, {"goal": "Open Clock", "device_id": "android-device-002"}
+                )
+                status_env, status_payload = parse_envelope(ws2.receive_text())
+                assert status_env.type == MessageType.TASK_STATUS
+                assert status_payload.reason == "muse_dispatch"
+                assert status_payload.summary == "Open Clock"
+                action_env, action_payload = parse_envelope(ws2.receive_text())
+                assert action_payload.action == AndroidActionType.GET_ACCESSIBILITY_TREE
+                _send_result(
+                    ws2, action_payload.action_id, action_payload.action, _screen("state-1"),
+                    session_id=session2, task_id=status_env.task_id,
+                )
+                pending["thread"].join(timeout=15)
+                assert not pending["thread"].is_alive()
+                assert pending["result"]["status_code"] == 200, pending["result"]
+                data = pending["result"]["json"]["data"]
+                assert data["device_id"] == "android-device-002"
+                assert data["origin"] == "muse_dispatch"
+                assert data["claim_id"]

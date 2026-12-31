@@ -68,6 +68,38 @@ data class ActiveTaskState(
     val pendingApproval: TaskApprovalRequestPayload? = null,
 )
 
+/**
+ * Applies a TASK_STATUS update to the visible task state.
+ *
+ * A `muse_dispatch` status means Muse created the task from chat (the user
+ * did not type it in Raaka): the summary carries the goal, so show it as the
+ * request and keep the task in a running state so Cancel/STOP stays usable.
+ */
+internal fun applyTaskStatus(
+    current: ActiveTaskState,
+    taskId: String?,
+    payload: TaskStatusPayload,
+): ActiveTaskState {
+    val dispatched = payload.reason == "muse_dispatch"
+    return current.copy(
+        taskId = taskId ?: current.taskId,
+        query = if (dispatched && payload.summary.isNotBlank()) payload.summary else current.query,
+        status = if (dispatched) "running" else payload.status,
+        summary = if (dispatched) "Muse dispatched this task from chat." else payload.summary,
+        currentStepLabel = if (payload.reason == "step_progress") {
+            payload.summary
+        } else {
+            current.currentStepLabel
+        },
+        steps = if (dispatched) emptyList() else current.steps,
+        planStepCount = if (dispatched) 0 else current.planStepCount,
+        completedStepCount = if (dispatched) 0 else current.completedStepCount,
+        verified = if (dispatched) false else current.verified,
+        conclusion = if (dispatched) null else current.conclusion,
+        pendingApproval = if (dispatched) null else current.pendingApproval,
+    )
+}
+
 data class BackendConnectionState(
     val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val sessionId: String? = null,
@@ -364,16 +396,7 @@ class BackendWebSocketClient(
             MessageType.TASK_STATUS -> {
                 val payload = RaakaJson.decodeFromJsonElement<TaskStatusPayload>(envelope.payload)
                 _state.value = _state.value.copy(
-                    task = _state.value.task.copy(
-                        taskId = envelope.taskId ?: _state.value.task.taskId,
-                        status = payload.status,
-                        summary = payload.summary,
-                        currentStepLabel = if (payload.reason == "step_progress") {
-                            payload.summary
-                        } else {
-                            _state.value.task.currentStepLabel
-                        },
-                    ),
+                    task = applyTaskStatus(_state.value.task, envelope.taskId, payload),
                 )
             }
 

@@ -86,6 +86,13 @@ class RelayClaimRequest(BaseModel):
     task_id: str | None = Field(default=None, max_length=128)
 
 
+class RelayDispatchRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=2048)
+    language: str = Field(default="en-IN", min_length=2, max_length=16)
+    session_id: str | None = Field(default=None, max_length=128)
+    device_id: str | None = Field(default=None, max_length=128)
+
+
 class RelayActionRequest(BaseModel):
     claim_id: str = Field(min_length=1, max_length=128)
     action: AndroidActionType
@@ -419,6 +426,19 @@ def create_app(
         # Non-secret pending flag only (no task ids/goals), for hook wake-up polls.
         count = agent_bridge.muse_relay.pending_count()
         return {"ok": True, "data": {"pending": count > 0, "pending_count": count}}
+
+    @app.post("/api/v1/muse-relay/dispatch")
+    async def muse_relay_dispatch(body: RelayDispatchRequest, request: Request) -> dict[str, Any]:
+        # Muse-initiated task: user asks Muse in chat, Muse creates the task
+        # on the connected phone and gets it back already claimed.
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.dispatch(
+            body.goal,
+            language=body.language,
+            session_id=body.session_id,
+            device_id=body.device_id,
+        )
+        return {"ok": True, "data": data}
 
     @app.post("/api/v1/muse-relay/claim")
     async def muse_relay_claim(body: RelayClaimRequest, request: Request) -> dict[str, Any]:

@@ -67,6 +67,34 @@ queue are in-memory, so a spin-down/restart drops them; the phone reconnects and
 tasks are re-issued. Provider credentials saved through the API do not survive a
 restart on the free tier.
 
+## Muse direct dispatch
+
+The user gives phone tasks to Muse in Muse chat; Muse creates the task on
+the backend and Raaka on the phone receives actions and executes them. No
+task needs to be typed in the Raaka app.
+
+`POST /api/v1/muse-relay/dispatch` (relay bearer token
+`RAAKA_AUTH__MUSE_RELAY_TOKEN`; the device token is rejected):
+
+```json
+{ "goal": "Open WhatsApp and search for a number", "language": "en-IN" }
+```
+
+Optional `session_id` or `device_id` selects the target phone; without one,
+dispatch requires exactly one connected device (zero connected returns
+`409 DEVICE_NOT_CONNECTED`, multiple returns `400` listing the device ids).
+The response is the claim payload (`task_id`, `claim_id`, `goal`,
+`origin: "muse_dispatch"`, latest `screen_state` when the initial observation
+finished within ~10s); Muse then posts actions to
+`/api/v1/muse-relay/tasks/{task_id}/actions` as usual. The phone shows the
+dispatched goal as a running task, so Cancel/STOP stays usable on-device.
+
+Raaka must already be running and connected — there is no wake-up/push path
+yet, so a killed app cannot receive a dispatched task. All existing safety
+gates are unchanged: one active task per session, step cap, stale-state
+guard, password/OTP/UPI blocking, secure-screen refusal, and on-device
+approval for sensitive actions.
+
 ## Phase 1 Operational Scope
 
 - The server stores device sessions **in memory only** during Phase 1 (`SessionManager`).

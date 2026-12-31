@@ -81,6 +81,7 @@ class RelayTask:
     device_id: str
     goal: str
     language: str = "en-IN"
+    origin: str = "device"  # device | muse_dispatch
     status: str = "queued"  # queued|claimed|dispatching|awaiting_approval|awaiting_user|terminal...
     step_count: int = 0
     created_at: datetime = field(default_factory=_utc_now)
@@ -159,6 +160,7 @@ class MuseRelayService:
         *,
         task_id: str | None = None,
         language: str = "en-IN",
+        origin: str = "device",
     ) -> dict[str, Any]:
         self._require_configured()
         session = self.sessions.get(session_id)
@@ -180,21 +182,31 @@ class MuseRelayService:
             device_id=session.device_id,
             goal=self._redact(goal),
             language=language,
+            origin=origin,
         )
         if session.last_screen_state is not None:
             task.screen_state = session.last_screen_state.model_dump(mode="json")
         self._tasks[tid] = task
         session.active_task_id = tid
         log_event(logger, logging.INFO, "Muse relay task queued", task_id=tid, session_id=session_id)
-        await self._emit(
-            task,
-            MessageType.TASK_STATUS,
-            {
-                "status": "queued",
-                "reason": "muse_relay",
-                "summary": "Queued for Muse. Muse will claim this task and act step by step.",
-            },
-        )
+        if origin == "muse_dispatch":
+            # Muse created this task; phone UI shows the goal and a running
+            # status so the user can see/stop what Muse is doing.
+            await self._emit(
+                task,
+                MessageType.TASK_STATUS,
+                {"status": "running", "reason": "muse_dispatch", "summary": task.goal},
+            )
+        else:
+            await self._emit(
+                task,
+                MessageType.TASK_STATUS,
+                {
+                    "status": "queued",
+                    "reason": "muse_relay",
+                    "summary": "Queued for Muse. Muse will claim this task and act step by step.",
+                },
+            )
         # Initial observation so Muse's first claim already carries screen state.
         task.observing = True
         task.changed.clear()
@@ -206,7 +218,79 @@ class MuseRelayService:
             "provider": "muse_relay",
             "model": "muse",
             "query": task.goal,
+            "origin": task.origin,
         }
+
+    async def dispatch(
+        self,
+        goal: str,
+        *,
+        language: str = "en-IN",
+        session_id: str | None = None,
+        device_id: str | None = None,
+        observation_wait_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Muse-initiated task: create on the connected phone and auto-claim.
+
+        The user gives the task to Muse in chat; Muse dispatches it here and
+        Raaka on the phone just receives actions. Raaka must already be
+        running and connected - there is no wake-up path yet.
+        """
+        self._require_configured()
+        if not goal or not goal.strip():
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, "Dispatch goal must not be empty.")
+        target_session_id = self._resolve_dispatch_session(session_id=session_id, device_id=device_id)
+        created = await self.create_task(
+            target_session_id,
+            goal.strip(),
+            language=language,
+            origin="muse_dispatch",
+        )
+        task = self._tasks[created["task_id"]]
+        # Bounded wait for the initial observation so the claim payload
+        # already carries screen state; claim anyway on timeout.
+        deadline = asyncio.get_running_loop().time() + max(0.0, observation_wait_seconds)
+        while task.observing and not task.terminal:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.05, remaining))
+        if task.terminal:
+            # e.g. user pressed STOP on the phone during initial observation.
+            return self.public_dict(task, include_screen=True)
+        return await self.claim(task.task_id)
+
+    def _resolve_dispatch_session(
+        self, *, session_id: str | None, device_id: str | None
+    ) -> str:
+        if session_id:
+            if self.sessions.get(session_id) is None:
+                raise ProtocolError(
+                    ErrorCode.DEVICE_NOT_CONNECTED,
+                    f"Session '{session_id}' is not connected. Open Raaka on the phone and tap Connect.",
+                )
+            return session_id
+        if device_id:
+            session = self.sessions.get_by_device(device_id)
+            if session is None:
+                raise ProtocolError(
+                    ErrorCode.DEVICE_NOT_CONNECTED,
+                    f"Device '{device_id}' is not connected. Open Raaka on the phone and tap Connect.",
+                )
+            return session.session_id
+        connected = self.sessions.list_sessions()
+        if not connected:
+            raise ProtocolError(
+                ErrorCode.DEVICE_NOT_CONNECTED,
+                "Raaka is not connected. Open Raaka on the phone and tap Connect, then retry.",
+            )
+        if len(connected) > 1:
+            device_ids = ", ".join(sorted(str(s["device_id"]) for s in connected))
+            raise ProtocolError(
+                ErrorCode.INVALID_MESSAGE,
+                f"Multiple devices are connected ({device_ids}); pass device_id to choose one.",
+            )
+        return str(connected[0]["session_id"])
 
     async def _initial_observation(self, task: RelayTask) -> None:
         try:
@@ -730,6 +814,7 @@ class MuseRelayService:
             "provider": "muse_relay",
             "goal": task.goal,
             "language": task.language,
+            "origin": task.origin,
             "status": task.status,
             "step": task.step_count,
             "step_cap": self.settings.relay.step_cap,
