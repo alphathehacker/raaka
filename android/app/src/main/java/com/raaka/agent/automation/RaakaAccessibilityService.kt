@@ -11,6 +11,9 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,6 +83,9 @@ class RaakaAccessibilityService : AccessibilityService() {
 
     private val treeBuilder = UiTreeBuilder()
 
+    /** Visible mouse cursor overlay; created lazily, detached on destroy. */
+    private val cursor: CursorOverlay by lazy { CursorOverlay(this) }
+
     @Volatile
     private var lastActivityName: String? = null
 
@@ -100,10 +106,11 @@ class RaakaAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // No long-running audio/feedback held; active actions fail safely via coroutine cancellation.
+        cursor.hideNow()
     }
 
     override fun onDestroy() {
+        cursor.detach()
         if (instance === this) {
             instance = null
         }
@@ -148,19 +155,43 @@ class RaakaAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun tapElementByTarget(
+    /**
+     * Tap an element the way a mouse would: cursor glides to the element, editable
+     * fields get a focus attempt, accessibility ACTION_CLICK is tried first, and if
+     * Android rejects it (WhatsApp search bar) a real gesture tap lands at the
+     * element bounds center instead.
+     */
+    suspend fun tapElementByTarget(
         bounds: UiBounds?,
         text: String? = null,
         contentDescription: String? = null,
         resourceId: String? = null,
-    ): Boolean {
-        val root = rootInActiveWindow ?: return false
+    ): TapElementOutcome {
+        val root = rootInActiveWindow ?: return TapElementOutcome(false, TapMethod.FAILED)
         try {
-            val target = findMatchingNode(root, bounds, text, contentDescription, resourceId) ?: return false
+            val target = findMatchingNode(root, bounds, text, contentDescription, resourceId)
+                ?: return TapElementOutcome(false, TapMethod.FAILED)
             try {
-                if (target.isPassword) return false
+                if (target.isPassword || !target.isEnabled) {
+                    return TapElementOutcome(false, TapMethod.FAILED)
+                }
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                val liveBounds = UiBounds(rect.left, rect.top, rect.right, rect.bottom)
+                val (screenW, screenH) = getScreenDimensions()
+                val center = CursorMotion.boundsCenterClamped(liveBounds, screenW, screenH)
+                    ?: CursorMotion.boundsCenterClamped(bounds, screenW, screenH)
+                if (center != null) cursor.moveTo(center)
+
+                var focusAttempted = false
+                if (CursorMotion.shouldAttemptFocus(target.isEditable, target.isPassword)) {
+                    focusAttempted = true
+                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                }
+
                 var clickable: AccessibilityNodeInfo? = target
                 val needsRelease = mutableListOf<AccessibilityNodeInfo>()
+                var clickAccepted = false
                 try {
                     while (clickable != null && !clickable.isClickable) {
                         val parent = clickable.parent
@@ -168,21 +199,53 @@ class RaakaAccessibilityService : AccessibilityService() {
                         clickable = parent
                     }
                     if (clickable != null && clickable.isEnabled) {
-                        return clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        clickAccepted = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     }
                 } finally {
                     needsRelease.forEach { safeRecycle(it) }
                 }
-                return false
+
+                if (clickAccepted) {
+                    cursor.pulse()
+                    cursor.scheduleHide()
+                    return TapElementOutcome(true, TapMethod.ACCESSIBILITY_CLICK, focusAttempted)
+                }
+
+                if (!CursorMotion.shouldGestureFallback(clickAccepted, center != null)) {
+                    cursor.scheduleHide()
+                    return TapElementOutcome(false, TapMethod.FAILED, focusAttempted)
+                }
+
+                // Real gesture tap at the cursor position: this is what focuses
+                // search fields that ignore ACTION_CLICK.
+                cursor.pulse()
+                val gestureOk = tapCoordinatesGesture(center!!.x, center.y, 90L)
+                if (gestureOk && CursorMotion.shouldAttemptFocus(target.isEditable, target.isPassword)) {
+                    focusAttempted = true
+                    runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                }
+                cursor.scheduleHide()
+                return TapElementOutcome(
+                    ok = gestureOk,
+                    method = when {
+                        !gestureOk -> TapMethod.FAILED
+                        focusAttempted -> TapMethod.FOCUS_AND_GESTURE
+                        else -> TapMethod.GESTURE_FALLBACK
+                    },
+                    focusAttempted = focusAttempted,
+                )
             } finally {
                 if (target !== root) safeRecycle(target)
             }
+        } catch (cancel: CancellationException) {
+            cursor.hideNow()
+            throw cancel
         } finally {
             safeRecycle(root)
         }
     }
 
-    fun typeTextIntoNode(
+    suspend fun typeTextIntoNode(
         textToType: String,
         bounds: UiBounds?,
         resourceId: String? = null,
@@ -200,11 +263,19 @@ class RaakaAccessibilityService : AccessibilityService() {
                 if (target.isPassword || !target.isEditable || !target.isEnabled) {
                     return false
                 }
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                val (screenW, screenH) = getScreenDimensions()
+                CursorMotion.boundsCenterClamped(
+                    UiBounds(rect.left, rect.top, rect.right, rect.bottom), screenW, screenH,
+                )?.let { cursor.moveTo(it) }
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
                 }
-                return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                val typed = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                cursor.scheduleHide()
+                return typed
             } finally {
                 if (target !== root) safeRecycle(target)
             }
@@ -213,7 +284,7 @@ class RaakaAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun scrollSemantic(forward: Boolean): Boolean {
+    suspend fun scrollSemantic(forward: Boolean): Boolean {
         val root = rootInActiveWindow ?: return false
         try {
             val scrollable = findFirstScrollable(root) ?: return false
@@ -223,7 +294,12 @@ class RaakaAccessibilityService : AccessibilityService() {
                 } else {
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 }
-                return scrollable.performAction(action)
+                val (screenW, screenH) = getScreenDimensions()
+                cursor.moveTo(CursorPoint(screenW / 2f, screenH / 2f))
+                cursor.pulse()
+                val scrolled = scrollable.performAction(action)
+                cursor.scheduleHide()
+                return scrolled
             } finally {
                 if (scrollable !== root) safeRecycle(scrollable)
             }
@@ -238,6 +314,21 @@ class RaakaAccessibilityService : AccessibilityService() {
 
     suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 80L): Boolean {
         if (x < 0f || y < 0f) return false
+        val (screenW, screenH) = getScreenDimensions()
+        val target = CursorMotion.clampToScreen(CursorPoint(x, y), screenW, screenH)
+        try {
+            cursor.moveTo(target)
+            cursor.pulse()
+            val ok = tapCoordinatesGesture(target.x, target.y, durationMs)
+            cursor.scheduleHide()
+            return ok
+        } catch (cancel: CancellationException) {
+            cursor.hideNow()
+            throw cancel
+        }
+    }
+
+    private suspend fun tapCoordinatesGesture(x: Float, y: Float, durationMs: Long): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(20L, 1_000L))
         return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
@@ -251,12 +342,30 @@ class RaakaAccessibilityService : AccessibilityService() {
         durationMs: Long = 350L,
     ): Boolean {
         if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) return false
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
+        val (screenW, screenH) = getScreenDimensions()
+        val from = CursorMotion.clampToScreen(CursorPoint(startX, startY), screenW, screenH)
+        val to = CursorMotion.clampToScreen(CursorPoint(endX, endY), screenW, screenH)
+        val gestureDuration = durationMs.coerceIn(50L, 3_000L)
+        try {
+            cursor.moveTo(from)
+            val path = Path().apply {
+                moveTo(from.x, from.y)
+                lineTo(to.x, to.y)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, gestureDuration)
+            // Cursor rides along the gesture path so scrolling/clicking is visible.
+            val ok = coroutineScope {
+                val follow = async { cursor.followPath(from, to, gestureDuration) }
+                val dispatched = dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+                follow.await()
+                dispatched
+            }
+            cursor.scheduleHide()
+            return ok
+        } catch (cancel: CancellationException) {
+            cursor.hideNow()
+            throw cancel
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(50L, 3_000L))
-        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
     }
 
     private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean =

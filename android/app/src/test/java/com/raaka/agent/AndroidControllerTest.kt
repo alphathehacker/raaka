@@ -6,6 +6,8 @@ import com.raaka.agent.automation.AppDriver
 import com.raaka.agent.automation.InstalledAppInfo
 import com.raaka.agent.automation.RawScreenObservation
 import com.raaka.agent.automation.ScreenshotDriver
+import com.raaka.agent.automation.TapElementOutcome
+import com.raaka.agent.automation.TapMethod
 import com.raaka.agent.automation.UiBounds
 import com.raaka.agent.automation.UiNodeSnapshot
 import com.raaka.agent.automation.UiTreeResult
@@ -56,9 +58,10 @@ private class FakeAccessibilityDriver : AccessibilityDriver {
         ),
     )
 
-    override fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): Boolean {
+    var tapOutcome = TapElementOutcome(true, TapMethod.ACCESSIBILITY_CLICK)
+    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome {
         tapCount++
-        return true
+        return tapOutcome
     }
 
     override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean {
@@ -67,8 +70,8 @@ private class FakeAccessibilityDriver : AccessibilityDriver {
     }
 
     override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean = true
-    override fun scrollSemantic(forward: Boolean): Boolean = scrollResult
-    override fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean = typeResult
+    override suspend fun scrollSemantic(forward: Boolean): Boolean = scrollResult
+    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean = typeResult
     override fun pressBack(): Boolean = backResult
     override fun pressHome(): Boolean = homeResult
 }
@@ -369,5 +372,40 @@ class AndroidControllerTest {
         )
         assertFalse(badCoords.ok)
         assertEquals(ErrorCode.INVALID_MESSAGE, badCoords.error?.code)
+    }
+
+    @Test
+    fun tapGestureFallbackMethodIsReportedInResultData() = runBlocking {
+        val (controller, ax, _) = setup()
+        // Simulate WhatsApp search bar: ACTION_CLICK rejected, gesture+focus lands.
+        ax.tapOutcome = TapElementOutcome(true, TapMethod.FOCUS_AND_GESTURE, focusAttempted = true)
+        val stateId = controller.execute(
+            ActionRequestPayload("o1", AndroidActionType.GET_ACCESSIBILITY_TREE),
+        ).screenState!!.stateId
+        val res = controller.execute(
+            ActionRequestPayload(
+                actionId = "t-search",
+                action = AndroidActionType.TAP_ELEMENT,
+                stateId = stateId,
+                arguments = buildJsonObject { put("element_id", "@e4") },
+            ),
+        )
+        assertTrue(res.ok)
+        assertEquals("focus_and_gesture", res.data["tap_method"]?.toString()?.trim('"'))
+        assertEquals("true", res.data["focus_attempted"]?.toString())
+
+        // Both click and gesture failing is an honest error, not a fake success.
+        ax.tapOutcome = TapElementOutcome(false, TapMethod.FAILED, focusAttempted = true)
+        val stateId2 = controller.stateTracker.currentState()!!.state.stateId
+        val failed = controller.execute(
+            ActionRequestPayload(
+                actionId = "t-search-2",
+                action = AndroidActionType.TAP_ELEMENT,
+                stateId = stateId2,
+                arguments = buildJsonObject { put("element_id", "@e4") },
+            ),
+        )
+        assertFalse(failed.ok)
+        assertEquals(ErrorCode.INTERNAL_ERROR, failed.error?.code)
     }
 }

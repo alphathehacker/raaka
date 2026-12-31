@@ -29,11 +29,11 @@ import kotlinx.serialization.json.put
 interface AccessibilityDriver {
     fun isServiceEnabled(): Boolean
     fun observeScreen(): RawScreenObservation
-    fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): Boolean
+    suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome
     suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean
     suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean
-    fun scrollSemantic(forward: Boolean): Boolean
-    fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean
+    suspend fun scrollSemantic(forward: Boolean): Boolean
+    suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean
     fun pressBack(): Boolean
     fun pressHome(): Boolean
 }
@@ -54,8 +54,9 @@ class LiveAccessibilityDriver : AccessibilityDriver {
     override fun observeScreen(): RawScreenObservation =
         checkNotNull(RaakaAccessibilityService.instance) { "AccessibilityService is not enabled." }.observeScreen()
 
-    override fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): Boolean =
-        RaakaAccessibilityService.instance?.tapElementByTarget(bounds, text, contentDescription, resourceId) ?: false
+    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome =
+        RaakaAccessibilityService.instance?.tapElementByTarget(bounds, text, contentDescription, resourceId)
+            ?: TapElementOutcome(false, TapMethod.FAILED)
 
     override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean =
         RaakaAccessibilityService.instance?.tapCoordinates(x, y, durationMs) ?: false
@@ -63,10 +64,10 @@ class LiveAccessibilityDriver : AccessibilityDriver {
     override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean =
         RaakaAccessibilityService.instance?.swipe(startX, startY, endX, endY, durationMs) ?: false
 
-    override fun scrollSemantic(forward: Boolean): Boolean =
+    override suspend fun scrollSemantic(forward: Boolean): Boolean =
         RaakaAccessibilityService.instance?.scrollSemantic(forward) ?: false
 
-    override fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean =
+    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean =
         RaakaAccessibilityService.instance?.typeTextIntoNode(text, bounds, resourceId, hintText) ?: false
 
     override fun pressBack(): Boolean = RaakaAccessibilityService.instance?.pressBack() ?: false
@@ -485,18 +486,18 @@ class AndroidController(
             }
         }
 
-        val tapped = accessibility.tapElement(
+        val outcome = accessibility.tapElement(
             bounds = node.bounds,
             text = node.text.ifBlank { text },
             contentDescription = node.contentDescription.ifBlank { desc },
             resourceId = node.resourceId.ifBlank { resourceId },
         )
-        if (!tapped) {
+        if (!outcome.ok) {
             val fresh = captureFreshState()
             return errorResult(
                 request = request,
                 code = ErrorCode.INTERNAL_ERROR,
-                message = "Accessibility tap on '${node.elementId}' was not accepted by Android.",
+                message = "Tap on '${node.elementId}' failed via accessibility click and gesture fallback.",
                 durationMs = elapsedMs(),
                 retryable = true,
                 screenState = fresh.state,
@@ -504,6 +505,8 @@ class AndroidController(
         }
         return finishWithVerification(request, previous, elapsedMs, buildJsonObject {
             put("tapped_element_id", node.elementId)
+            put("tap_method", outcome.method.wire)
+            put("focus_attempted", outcome.focusAttempted)
         })
     }
 
