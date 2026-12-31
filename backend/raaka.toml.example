@@ -8,11 +8,16 @@ state_dir = "./raaka-state"
 [server]
 host = "127.0.0.1"
 port = 8443
-# Production requires TLS certificates and HTTPS/WSS.
-# Plain HTTP/WS is only allowed when allow_insecure_dev = true on loopback/dev.
+# Production requires TLS certificates and HTTPS/WSS, OR explicit proxy-TLS
+# mode (tls_terminated_by_proxy = true, env RAAKA_SERVER__TLS_TERMINATED_BY_PROXY)
+# when a platform proxy such as Render terminates TLS and forwards plain HTTP.
+# Proxy mode allows binding 0.0.0.0 without local certificates, but requires
+# auth.require_auth = true and cannot combine with tls_enabled/allow_insecure_dev.
+# Plain HTTP/WS is otherwise only allowed when allow_insecure_dev = true on loopback/dev.
 tls_enabled = false
 tls_cert_file = ""
 tls_key_file = ""
+tls_terminated_by_proxy = false
 allow_insecure_dev = true
 heartbeat_interval_seconds = 15.0
 heartbeat_timeout_seconds = 45.0

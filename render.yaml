@@ -1,0 +1,47 @@
+# Render Blueprint for the Raaka backend (free web service).
+# Render terminates TLS at its proxy and forwards plain HTTP to the process,
+# so the backend runs in explicit proxy-TLS mode
+# (RAAKA_SERVER__TLS_TERMINATED_BY_PROXY=true) with no local certificates.
+# Secret values are NEVER committed here: sync:false variables are entered
+# in the Render dashboard when the Blueprint is created.
+services:
+  - type: web
+    name: raaka-backend
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    rootDir: backend
+    buildCommand: pip install .
+    startCommand: RAAKA_SERVER__HOST=0.0.0.0 RAAKA_SERVER__PORT=$PORT raaka-backend
+    healthCheckPath: /health
+    envVars:
+      # pyproject.toml requires Python >=3.12; pin a fully qualified version
+      # (Render's default moves over time and may outrun pinned dependencies).
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      - key: RAAKA_ENVIRONMENT
+        value: production
+      - key: RAAKA_SERVER__HOST
+        value: 0.0.0.0
+      - key: RAAKA_SERVER__TLS_TERMINATED_BY_PROXY
+        value: "true"
+      - key: RAAKA_AUTH__REQUIRE_AUTH
+        value: "true"
+      - key: RAAKA_LLM__PROVIDER
+        value: muse_relay
+      # Free-tier filesystem is ephemeral; keep runtime state out of the
+      # source tree. Sessions and the relay queue are in-memory anyway.
+      - key: RAAKA_STATE_DIR
+        value: /tmp/raaka-state
+      # Dashboard-entered secrets (never committed):
+      # device bearer token, >=16 chars, distinct from the relay token.
+      - key: RAAKA_AUTH__BEARER_TOKEN
+        sync: false
+      # Muse-side relay token, >=16 chars, distinct from the device token.
+      - key: RAAKA_AUTH__MUSE_RELAY_TOKEN
+        sync: false
+      # Credential-vault master key: a Fernet key (44-char urlsafe-base64,
+      # e.g. output of Fernet.generate_key()), not an arbitrary string.
+      - key: RAAKA_MASTER_KEY
+        sync: false

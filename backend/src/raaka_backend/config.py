@@ -16,6 +16,9 @@ import tomllib
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 ENV_PREFIX = "RAAKA_"
+# RAAKA_* variables consumed outside RaakaSettings (config-file selection and the
+# credential-vault master key). They must not be parsed as settings fields.
+_NON_SETTINGS_ENV = {f"{ENV_PREFIX}CONFIG", f"{ENV_PREFIX}MASTER_KEY"}
 LLMProviderKind = Literal[
     "unconfigured",
     "nvidia_nim",
@@ -62,6 +65,12 @@ class ServerSettings(_StrictModel):
     tls_enabled: bool = False
     tls_cert_file: str = ""
     tls_key_file: str = ""
+    # Explicit platform-proxy mode (e.g. Render): the platform proxy terminates
+    # TLS and forwards plain HTTP to this process, so binding 0.0.0.0 without
+    # local certificates is allowed. Only set this when a trusted proxy in
+    # front of the process really terminates TLS; never combine it with
+    # tls_enabled or allow_insecure_dev.
+    tls_terminated_by_proxy: bool = False
     allow_insecure_dev: bool = False
     heartbeat_interval_seconds: float = Field(default=15.0, gt=0, le=300)
     heartbeat_timeout_seconds: float = Field(default=45.0, gt=0, le=600)
@@ -71,9 +80,22 @@ class ServerSettings(_StrictModel):
     def validate_tls_and_timeouts(self) -> ServerSettings:
         if self.heartbeat_timeout_seconds <= self.heartbeat_interval_seconds:
             raise ValueError("heartbeat_timeout_seconds must exceed heartbeat_interval_seconds")
+        if self.tls_terminated_by_proxy and self.tls_enabled:
+            raise ValueError(
+                "tls_terminated_by_proxy=true conflicts with tls_enabled=true; "
+                "choose one TLS termination mode"
+            )
+        if self.tls_terminated_by_proxy and self.allow_insecure_dev:
+            raise ValueError(
+                "tls_terminated_by_proxy=true conflicts with allow_insecure_dev=true"
+            )
         if self.tls_enabled:
             if not self.tls_cert_file or not self.tls_key_file:
                 raise ValueError("tls_enabled=true requires both tls_cert_file and tls_key_file")
+        elif self.tls_terminated_by_proxy:
+            # Plain HTTP bind is safe only because the platform proxy in front
+            # of this process terminates TLS (HTTPS/WSS at the edge).
+            pass
         elif not self.allow_insecure_dev:
             raise ValueError("TLS is required unless allow_insecure_dev=true is set explicitly")
         elif not _is_loopback_host(self.host):
@@ -168,11 +190,26 @@ class RaakaSettings(_StrictModel):
                 "muse_relay provider requires a Muse relay token of at least 16 characters "
                 "(set RAAKA_AUTH__MUSE_RELAY_TOKEN)"
             )
+        if self.server.tls_terminated_by_proxy and not self.auth.require_auth:
+            # Proxy mode means the service is reachable through a public TLS
+            # edge; it must never run without authentication.
+            raise ValueError("tls_terminated_by_proxy=true requires auth.require_auth=true")
         if self.environment == "production":
             if relay_token and len(relay_token) < 16:
                 raise ValueError("production Muse relay token must be at least 16 characters")
-            if not self.server.tls_enabled or self.server.allow_insecure_dev:
-                raise ValueError("production environment requires TLS and allow_insecure_dev=false")
+            if self.server.tls_terminated_by_proxy and len(relay_token) < 16:
+                raise ValueError(
+                    "production tls_terminated_by_proxy=true requires a Muse relay token "
+                    "of at least 16 characters (set RAAKA_AUTH__MUSE_RELAY_TOKEN)"
+                )
+            if self.server.allow_insecure_dev or not (
+                self.server.tls_enabled or self.server.tls_terminated_by_proxy
+            ):
+                raise ValueError(
+                    "production environment requires TLS (tls_enabled with certificates, or "
+                    "tls_terminated_by_proxy=true behind a TLS-terminating platform proxy) "
+                    "and allow_insecure_dev=false"
+                )
             if not self.auth.require_auth:
                 raise ValueError("production environment requires auth.require_auth=true")
             token = self.auth.bearer_token.get_secret_value() if self.auth.bearer_token else ""
@@ -191,7 +228,7 @@ class RaakaSettings(_StrictModel):
 
 def _apply_env_overrides(data: dict, environ: Mapping[str, str]) -> None:
     for key, value in environ.items():
-        if not key.startswith(ENV_PREFIX) or key == f"{ENV_PREFIX}CONFIG":
+        if not key.startswith(ENV_PREFIX) or key in _NON_SETTINGS_ENV:
             continue
         path = key[len(ENV_PREFIX):].lower().split("__")
         cursor = data

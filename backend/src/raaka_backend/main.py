@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     if settings.server.tls_enabled:
         uvicorn_kwargs["ssl_certfile"] = settings.server.tls_cert_file
         uvicorn_kwargs["ssl_keyfile"] = settings.server.tls_key_file
+    if settings.server.tls_terminated_by_proxy:
+        # Only in explicit proxy mode: trust X-Forwarded-* from the platform
+        # proxy that terminates TLS (e.g. Render). Never enable this when the
+        # process is directly reachable, or clients could spoof those headers.
+        uvicorn_kwargs["proxy_headers"] = True
+        uvicorn_kwargs["forwarded_allow_ips"] = "*"
     uvicorn.run(app, **uvicorn_kwargs)
     return 0
 
