@@ -22,7 +22,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import json
 import logging
+import math
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
@@ -55,6 +57,73 @@ STATE_BOUND_ACTIONS = frozenset(
     }
 )
 _MAX_SCREENSHOT_B64_CHARS = 8_000_000
+# Caps for action-result `data` echoed in last_result/history. Diagnostics
+# (overlay_attached, gesture_completed, tap_method, bounds_used, ...) are
+# small; anything big (accessibility nodes, screenshots) stays only in
+# observation_data/screenshot, never duplicated into last_result.
+_MAX_RESULT_DATA_BYTES = 16_384
+_MAX_RESULT_DATA_KEYS = 64
+_MAX_RESULT_DATA_STRING = 512
+_MAX_RESULT_DATA_LIST = 64
+_MAX_RESULT_DATA_DEPTH = 4
+_DROPPED_DATA_KEY_PARTS = (
+    "base64",
+    "password",
+    "passwd",
+    "otp",
+    "token",
+    "secret",
+    "credential",
+    "screenshot",
+)
+
+
+def _sanitize_result_value(value: Any, depth: int) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        if len(value) > _MAX_RESULT_DATA_STRING:
+            return value[:_MAX_RESULT_DATA_STRING] + "…[truncated]"
+        return value
+    if depth >= _MAX_RESULT_DATA_DEPTH:
+        return None
+    if isinstance(value, dict):
+        return _sanitize_result_data(value, depth + 1)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_result_value(item, depth + 1) for item in value[:_MAX_RESULT_DATA_LIST]]
+    return None
+
+
+def _sanitize_result_data(data: dict[str, Any], _depth: int = 0) -> dict[str, Any]:
+    """JSON-safe, size-capped copy of an Android action result's `data`.
+
+    Drops binary/credential-shaped keys at any depth, truncates long strings,
+    caps keys/list length/nesting, and if the whole payload is still too
+    large keeps only the small entries (diagnostics) and names the dropped
+    keys under `_truncated_keys`.
+    """
+    out: dict[str, Any] = {}
+    for key, value in list(data.items())[:_MAX_RESULT_DATA_KEYS]:
+        name = str(key)[:128]
+        lowered = name.lower()
+        if any(part in lowered for part in _DROPPED_DATA_KEY_PARTS):
+            continue
+        out[name] = _sanitize_result_value(value, _depth)
+    if _depth == 0 and len(json.dumps(out, default=str)) > _MAX_RESULT_DATA_BYTES:
+        kept: dict[str, Any] = {}
+        dropped: list[str] = []
+        for name, value in out.items():
+            if len(json.dumps(value, default=str)) <= 1024:
+                kept[name] = value
+            else:
+                dropped.append(name)
+        kept["_truncated_keys"] = dropped
+        out = kept
+    return out
 
 EmitFn = Callable[[str, str, str, MessageType, dict[str, Any]], Awaitable[None]]
 RedactFn = Callable[[str], str]
@@ -306,6 +375,7 @@ class MuseRelayService:
                 "executed": False,
                 "action": AndroidActionType.GET_ACCESSIBILITY_TREE.value,
                 "error": {"code": err.code.value, "message": err.message},
+                "data": {},
             }
         except asyncio.CancelledError:
             raise
@@ -315,6 +385,7 @@ class MuseRelayService:
                 "executed": False,
                 "action": AndroidActionType.GET_ACCESSIBILITY_TREE.value,
                 "error": {"code": ErrorCode.INTERNAL_ERROR.value, "message": type(exc).__name__},
+                "data": {},
             }
         finally:
             task.observing = False
@@ -596,6 +667,7 @@ class MuseRelayService:
                 "action": pending.action.value,
                 "action_id": pending.action_id,
                 "error": {"code": ErrorCode.CONFIRMATION_REQUIRED.value, "message": "User denied on device."},
+                "data": {},
             }
             task.history.append({"action": pending.action.value, "status": "denied", "step": task.step_count})
             task.status = "claimed" if task.claim_id else "queued"
@@ -640,6 +712,7 @@ class MuseRelayService:
                 "action": pending.action.value,
                 "action_id": pending.action_id,
                 "error": {"code": err.code.value, "message": err.message},
+                "data": {},
             }
             task.history.append({"action": pending.action.value, "status": "error", "step": task.step_count})
         except asyncio.CancelledError:
@@ -651,6 +724,7 @@ class MuseRelayService:
                 "action": pending.action.value,
                 "action_id": pending.action_id,
                 "error": {"code": ErrorCode.INTERNAL_ERROR.value, "message": type(exc).__name__},
+                "data": {},
             }
         finally:
             if task.pending_action is pending:
@@ -681,6 +755,11 @@ class MuseRelayService:
                 task.screenshot = None
                 data = {}
         task.observation_data = data
+        # Sanitized copy so Muse sees per-action diagnostics (tap method,
+        # gesture outcome, overlay state, bounds) in last_result/history.
+        # `data` is already {} for secure screens, and screenshot base64 was
+        # popped above; the sanitizer drops any remaining binary/secret keys.
+        result_data = _sanitize_result_data(data)
         task.last_result = {
             "ok": result.ok,
             "executed": result.executed,
@@ -689,9 +768,15 @@ class MuseRelayService:
             "duration_ms": result.duration_ms,
             "warnings": list(result.warnings),
             "error": result.error.model_dump(mode="json") if result.error else None,
+            "data": result_data,
         }
         task.history.append(
-            {"action": result.action.value, "status": "ok" if result.ok else "failed", "step": task.step_count}
+            {
+                "action": result.action.value,
+                "status": "ok" if result.ok else "failed",
+                "step": task.step_count,
+                "data": result_data,
+            }
         )
         task.touch()
 

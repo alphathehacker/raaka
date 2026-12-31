@@ -6,7 +6,9 @@ import com.raaka.agent.automation.AppDriver
 import com.raaka.agent.automation.InstalledAppInfo
 import com.raaka.agent.automation.RawScreenObservation
 import com.raaka.agent.automation.ScreenshotDriver
+import com.raaka.agent.automation.GestureOutcome
 import com.raaka.agent.automation.TapElementOutcome
+import com.raaka.agent.automation.TypeTextOutcome
 import com.raaka.agent.automation.TapMethod
 import com.raaka.agent.automation.UiBounds
 import com.raaka.agent.automation.UiNodeSnapshot
@@ -64,14 +66,14 @@ private class FakeAccessibilityDriver : AccessibilityDriver {
         return tapOutcome
     }
 
-    override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean {
+    override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): GestureOutcome {
         tapCount++
-        return true
+        return GestureOutcome(true, overlayAttached = true, gestureCompleted = true)
     }
 
-    override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean = true
+    override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): GestureOutcome = GestureOutcome(true, overlayAttached = true, gestureCompleted = true)
     override suspend fun scrollSemantic(forward: Boolean): Boolean = scrollResult
-    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean = typeResult
+    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): TypeTextOutcome = TypeTextOutcome(typeResult, method = if (typeResult) "set_text" else "failed", overlayAttached = true, nodeEditable = true)
     override fun pressBack(): Boolean = backResult
     override fun pressHome(): Boolean = homeResult
 }
@@ -378,7 +380,7 @@ class AndroidControllerTest {
     fun tapGestureFallbackMethodIsReportedInResultData() = runBlocking {
         val (controller, ax, _) = setup()
         // Simulate WhatsApp search bar: ACTION_CLICK rejected, gesture+focus lands.
-        ax.tapOutcome = TapElementOutcome(true, TapMethod.FOCUS_AND_GESTURE, focusAttempted = true)
+        ax.tapOutcome = TapElementOutcome(true, TapMethod.FOCUS_AND_GESTURE, focusAttempted = true, overlayAttached = true, gestureCompleted = true, nodeEditable = true, ancestorUsed = true)
         val stateId = controller.execute(
             ActionRequestPayload("o1", AndroidActionType.GET_ACCESSIBILITY_TREE),
         ).screenState!!.stateId
@@ -393,9 +395,12 @@ class AndroidControllerTest {
         assertTrue(res.ok)
         assertEquals("focus_and_gesture", res.data["tap_method"]?.toString()?.trim('"'))
         assertEquals("true", res.data["focus_attempted"]?.toString())
+        assertEquals("true", res.data["overlay_attached"]?.toString())
+        assertEquals("true", res.data["gesture_completed"]?.toString())
+        assertEquals("true", res.data["ancestor_used"]?.toString())
 
         // Both click and gesture failing is an honest error, not a fake success.
-        ax.tapOutcome = TapElementOutcome(false, TapMethod.FAILED, focusAttempted = true)
+        ax.tapOutcome = TapElementOutcome(false, TapMethod.FAILED, focusAttempted = true, overlayAttached = true, gestureCompleted = false)
         val stateId2 = controller.stateTracker.currentState()!!.state.stateId
         val failed = controller.execute(
             ActionRequestPayload(
@@ -407,5 +412,8 @@ class AndroidControllerTest {
         )
         assertFalse(failed.ok)
         assertEquals(ErrorCode.INTERNAL_ERROR, failed.error?.code)
+        // Diagnostics ride along on failure too.
+        assertEquals("false", failed.data["gesture_completed"]?.toString())
+        assertEquals("true", failed.data["overlay_attached"]?.toString())
     }
 }

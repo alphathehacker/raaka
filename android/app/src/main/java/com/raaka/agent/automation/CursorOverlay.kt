@@ -16,24 +16,44 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** A point on screen in pixels. Pure value type so motion logic is JVM-testable. */
 data class CursorPoint(val x: Float, val y: Float)
 
+/** Where the small cursor window sits and where the arrow tip is inside it. */
+data class CursorWindowPlacement(
+    val windowX: Int,
+    val windowY: Int,
+    val tipLocalX: Float,
+    val tipLocalY: Float,
+)
+
+/** Node flags used by the pure tap-target selection logic. */
+data class TapNodeFlags(
+    val clickable: Boolean,
+    val editable: Boolean,
+    val enabled: Boolean,
+    val isPassword: Boolean,
+)
+
 /**
- * Pure cursor motion + tap-decision logic (no Android types) so it can be unit tested on the JVM.
+ * Pure cursor motion + tap/typing decision logic (no Android types), JVM-testable.
  *
- * The visible cursor is not decoration only: when Android rejects an accessibility
- * ACTION_CLICK (e.g. WhatsApp's search bar), Raaka falls back to a real dispatched
- * gesture at the element bounds, and the cursor shows the user exactly where that
- * gesture lands.
+ * v0.4.1 lesson: a full-screen alpha-1.0 overlay likely trips Android 12+
+ * anti-tapjacking (touches through overlay windows with opacity > 0.8 are
+ * blocked), cancelling our own dispatchGesture. So the cursor lives in a
+ * small window and is hidden for the exact moment of every gesture.
  */
 object CursorMotion {
-    /** Ease-in-out cubic; monotonic on [0,1], ease(0)=0, ease(1)=1. */
+    /** Idle time before the cursor fades; long enough to stay visible through a task. */
+    const val IDLE_HIDE_DELAY_MS = 6_000L
+
     fun easeInOut(t: Float): Float {
         val c = t.coerceIn(0f, 1f)
         return if (c < 0.5f) 4f * c * c * c else 1f - ((-2f * c + 2f).let { it * it * it }) / 2f
@@ -44,13 +64,11 @@ object CursorMotion {
         return CursorPoint(from.x + (to.x - from.x) * e, from.y + (to.y - from.y) * e)
     }
 
-    /** Eased path points from [from] to [to]; first == from, last == to, progress monotonic. */
     fun pathPoints(from: CursorPoint, to: CursorPoint, steps: Int): List<CursorPoint> {
         val n = steps.coerceAtLeast(1)
         return (0..n).map { i -> interpolate(from, to, i.toFloat() / n.toFloat()) }
     }
 
-    /** Linear path (used while following a swipe/scroll gesture already in flight). */
     fun linearPathPoints(from: CursorPoint, to: CursorPoint, steps: Int): List<CursorPoint> {
         val n = steps.coerceAtLeast(1)
         return (0..n).map { i ->
@@ -65,7 +83,6 @@ object CursorMotion {
         return CursorPoint(point.x.coerceIn(marginPx, maxX), point.y.coerceIn(marginPx, maxY))
     }
 
-    /** Center of [bounds], clamped on-screen; null when bounds are empty/invalid. */
     fun boundsCenterClamped(bounds: UiBounds?, widthPx: Int, heightPx: Int): CursorPoint? {
         if (bounds == null || bounds.width <= 0 || bounds.height <= 0) return null
         return clampToScreen(
@@ -75,24 +92,64 @@ object CursorMotion {
         )
     }
 
-    /** Animation time grows with distance but stays snappy so tasks do not crawl. */
     fun moveDurationMs(from: CursorPoint, to: CursorPoint): Long {
         val dist = hypot(to.x - from.x, to.y - from.y)
         return (160f + dist * 0.22f).toLong().coerceIn(180L, 480L)
     }
 
-    /**
-     * Gesture fallback is chosen exactly when the accessibility click was not
-     * accepted and we have a valid on-screen target to tap for real.
-     */
     fun shouldGestureFallback(clickAccepted: Boolean, hasValidBounds: Boolean): Boolean =
         !clickAccepted && hasValidBounds
 
-    /** Editable fields (search boxes) get an explicit focus attempt; password fields never. */
     fun shouldAttemptFocus(editable: Boolean, isPassword: Boolean): Boolean = editable && !isPassword
+
+    /**
+     * Placement of the small cursor window for [target]: window is clamped on
+     * screen, but the tip local offset is recomputed so the arrow tip still
+     * lands exactly on the target even at screen edges.
+     */
+    fun windowPlacement(
+        target: CursorPoint,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        windowSizePx: Int,
+        tipOffsetX: Float,
+        tipOffsetY: Float,
+    ): CursorWindowPlacement {
+        val maxX = (screenWidthPx - windowSizePx).coerceAtLeast(0)
+        val maxY = (screenHeightPx - windowSizePx).coerceAtLeast(0)
+        val wx = (target.x - tipOffsetX).roundToInt().coerceIn(0, maxX)
+        val wy = (target.y - tipOffsetY).roundToInt().coerceIn(0, maxY)
+        return CursorWindowPlacement(
+            windowX = wx,
+            windowY = wy,
+            tipLocalX = target.x - wx,
+            tipLocalY = target.y - wy,
+        )
+    }
+
+    /**
+     * Clickable-ancestor rule: given flags for [target, parent, grandparent, ...],
+     * pick the first enabled, non-password clickable node. -1 when none (gesture
+     * at the target bounds is then the fallback).
+     */
+    fun chooseClickableAncestor(chain: List<TapNodeFlags>): Int =
+        chain.indexOfFirst { it.clickable && it.enabled && !it.isPassword }
+
+    /** Typing may only ever go into an enabled, editable, non-password node. */
+    fun canTypeInto(flags: TapNodeFlags): Boolean = flags.editable && flags.enabled && !flags.isPassword
+
+    /**
+     * Typing plan after a SET_TEXT attempt: success stops; failure retries once
+     * on the freshly focused editable node; never clipboard/paste (would clobber
+     * the user's clipboard).
+     */
+    fun typingNextStep(setTextAccepted: Boolean, alreadyRetried: Boolean): String = when {
+        setTextAccepted -> "done"
+        !alreadyRetried -> "refocus_and_set_text"
+        else -> "failed"
+    }
 }
 
-/** How a tap_element actually landed, reported back to the backend in result data. */
 enum class TapMethod(val wire: String) {
     ACCESSIBILITY_CLICK("accessibility_click"),
     GESTURE_FALLBACK("gesture_fallback"),
@@ -100,26 +157,52 @@ enum class TapMethod(val wire: String) {
     FAILED("failed"),
 }
 
+/** Tap result + diagnostics surfaced to the backend in result data. */
 data class TapElementOutcome(
     val ok: Boolean,
     val method: TapMethod,
     val focusAttempted: Boolean = false,
+    val overlayAttached: Boolean = false,
+    val gestureCompleted: Boolean? = null,
+    val nodeClickable: Boolean = false,
+    val nodeEditable: Boolean = false,
+    val nodeFocused: Boolean = false,
+    val boundsUsed: UiBounds? = null,
+    val ancestorUsed: Boolean = false,
+    val editableDescendantUsed: Boolean = false,
+)
+
+/** Gesture (tap_coordinates/swipe) result + diagnostics. */
+data class GestureOutcome(
+    val ok: Boolean,
+    val overlayAttached: Boolean = false,
+    val gestureCompleted: Boolean? = null,
+)
+
+/** Typing result + diagnostics. method: set_text / set_text_refocus / failed. */
+data class TypeTextOutcome(
+    val ok: Boolean,
+    val method: String = "failed",
+    val overlayAttached: Boolean = false,
+    val nodeEditable: Boolean = false,
+    val nodeFocused: Boolean = false,
+    val boundsUsed: UiBounds? = null,
+    val editableDescendantUsed: Boolean = false,
 )
 
 /**
- * Visible mouse-style cursor drawn in an accessibility overlay window
- * (TYPE_ACCESSIBILITY_OVERLAY): no extra user permission, never touchable or
- * focusable, hidden from the accessibility tree, so it cannot block the user's
- * touches or pollute screen observations.
- *
- * All view work happens on the main thread; suspend functions are cancellable so
- * STOP/task-cancel stops the animation immediately.
+ * Visible mouse-style cursor in a SMALL accessibility overlay window
+ * (TYPE_ACCESSIBILITY_OVERLAY, ~96dp, positioned by LayoutParams x/y).
+ * Never full-screen, never touchable/focusable, hidden from the a11y tree,
+ * and hidden (window alpha 0) during every dispatched gesture so Android
+ * anti-tapjacking cannot cancel the gesture.
  */
 class CursorOverlay(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var cursorView: CursorView? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
     private var animator: ValueAnimator? = null
     private var hideRunnable: Runnable? = null
 
@@ -127,53 +210,84 @@ class CursorOverlay(private val context: Context) {
     var position: CursorPoint? = null
         private set
 
+    @Volatile
+    var isAttached: Boolean = false
+        private set
+
+    private val density: Float get() = context.resources.displayMetrics.density
+    private val windowSizePx: Int get() = (WINDOW_DP * density).roundToInt()
+    private val tipOffsetX: Float get() = TIP_X_DP * density
+    private val tipOffsetY: Float get() = TIP_Y_DP * density
+
     private inner class CursorView(ctx: Context) : View(ctx) {
-        var cursor: CursorPoint? = null
+        var tipLocal: CursorPoint? = null
         var pulseRadius: Float = 0f
         var pulseAlpha: Int = 0
 
-        private val density = resources.displayMetrics.density
+        private val d = resources.displayMetrics.density
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+            color = Color.rgb(0, 122, 255)
             style = Paint.Style.FILL
-            setShadowLayer(4f * density, 1.5f * density, 2f * density, Color.argb(140, 0, 0, 0))
+            setShadowLayer(4f * d, 1.5f * d, 2f * d, Color.argb(160, 0, 0, 0))
         }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f * d
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             style = Paint.Style.STROKE
-            strokeWidth = 1.8f * density
+            strokeWidth = 1.2f * d
             strokeJoin = Paint.Join.ROUND
         }
         private val pulsePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(0, 150, 255)
             style = Paint.Style.STROKE
-            strokeWidth = 3f * density
+            strokeWidth = 3.5f * d
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(0, 200, 120)
+            style = Paint.Style.FILL
+        }
+        private val dotStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 2f * d
         }
 
         override fun onDraw(canvas: Canvas) {
-            val p = cursor ?: return
+            val p = tipLocal ?: return
             if (pulseAlpha > 0 && pulseRadius > 0f) {
                 pulsePaint.alpha = pulseAlpha
                 canvas.drawCircle(p.x, p.y, pulseRadius, pulsePaint)
             }
-            // Classic mouse arrow, tip at the exact target point.
-            val s = density
+            // Status dot above the tip (agent-active indicator).
+            val dotY = p.y - 22f * d
+            if (dotY > 8f * d) {
+                canvas.drawCircle(p.x, dotY, 7f * d, dotPaint)
+                canvas.drawCircle(p.x, dotY, 7f * d, dotStroke)
+            }
+            // ~36dp mouse arrow, tip exactly at the target point.
+            val s = d
             val arrow = Path().apply {
                 moveTo(p.x, p.y)
-                lineTo(p.x, p.y + 24f * s)
-                lineTo(p.x + 6.5f * s, p.y + 18.5f * s)
-                lineTo(p.x + 10f * s, p.y + 28f * s)
-                lineTo(p.x + 13.5f * s, p.y + 26.5f * s)
-                lineTo(p.x + 10f * s, p.y + 17f * s)
-                lineTo(p.x + 17f * s, p.y + 17f * s)
+                lineTo(p.x, p.y + 36f * s)
+                lineTo(p.x + 9.5f * s, p.y + 27.5f * s)
+                lineTo(p.x + 15f * s, p.y + 42f * s)
+                lineTo(p.x + 20.5f * s, p.y + 39.5f * s)
+                lineTo(p.x + 15f * s, p.y + 25f * s)
+                lineTo(p.x + 25f * s, p.y + 25f * s)
                 close()
             }
             canvas.drawPath(arrow, fillPaint)
             canvas.drawPath(arrow, strokePaint)
+            canvas.drawPath(arrow, outlinePaint)
         }
     }
 
-    /** Attach the overlay if needed. Main thread only. Returns false if the window was refused. */
+    /** Attach the small overlay window if needed. Main thread only. */
     private fun ensureAttached(): Boolean {
         if (cursorView != null) return true
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
@@ -183,8 +297,8 @@ class CursorOverlay(private val context: Context) {
             isFocusable = false
         }
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+            windowSizePx,
+            windowSizePx,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -192,77 +306,93 @@ class CursorOverlay(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            alpha = 1f
+        }
         return try {
             wm.addView(view, params)
             windowManager = wm
             cursorView = view
+            layoutParams = params
+            isAttached = true
             true
         } catch (_: Throwable) {
+            isAttached = false
             false
         }
     }
 
-    /** Show the cursor and glide it to [target]. Cancellable (STOP cancels the glide). */
-    suspend fun moveTo(target: CursorPoint, durationMs: Long? = null) {
-        withContext(Dispatchers.Main) {
-            cancelPendingHide()
-            if (!ensureAttached()) return@withContext
-            val view = cursorView ?: return@withContext
-            view.alpha = 1f
-            val from = position ?: CursorPoint(target.x, target.y)
-            position = target
-            view.cursor = from
-            view.invalidate()
-            val duration = durationMs ?: CursorMotion.moveDurationMs(from, target)
-            if (duration <= 0L || from == target) {
-                view.cursor = target
-                view.invalidate()
-                return@withContext
-            }
-            animateValue(duration) { t ->
-                val p = CursorMotion.interpolate(from, target, t)
-                view.cursor = p
-                view.invalidate()
-            }
-            view.cursor = target
-            view.invalidate()
-        }
+    private fun screenSize(): Pair<Int, Int> {
+        val m = context.resources.displayMetrics
+        return m.widthPixels to m.heightPixels
     }
 
-    /** Follow a straight gesture path (swipe/scroll) over [durationMs]. Cancellable. */
-    suspend fun followPath(from: CursorPoint, to: CursorPoint, durationMs: Long) {
+    /** Move window so arrow tip is at [target]. Main thread only. */
+    private fun placeAt(target: CursorPoint) {
+        val view = cursorView ?: return
+        val params = layoutParams ?: return
+        val (sw, sh) = screenSize()
+        val placement = CursorMotion.windowPlacement(target, sw, sh, windowSizePx, tipOffsetX, tipOffsetY)
+        params.x = placement.windowX
+        params.y = placement.windowY
+        view.tipLocal = CursorPoint(placement.tipLocalX, placement.tipLocalY)
+        runCatching { windowManager?.updateViewLayout(view, params) }
+        view.invalidate()
+    }
+
+    /** Show cursor and glide window to [target]. Returns overlay-attached. Cancellable. */
+    suspend fun moveTo(target: CursorPoint, durationMs: Long? = null): Boolean =
         withContext(Dispatchers.Main) {
             cancelPendingHide()
-            if (!ensureAttached()) return@withContext
-            val view = cursorView ?: return@withContext
+            if (!ensureAttached()) return@withContext false
+            val view = cursorView ?: return@withContext false
+            setWindowAlpha(1f)
             view.alpha = 1f
+            val from = position ?: target
+            position = target
+            placeAt(from)
+            val duration = durationMs ?: CursorMotion.moveDurationMs(from, target)
+            if (duration > 0L && from != target) {
+                animateValue(duration) { t -> placeAt(CursorMotion.interpolate(from, target, t)) }
+            }
+            placeAt(target)
+            true
+        }
+
+    /** Glide along a path (kept for compatibility; gestures hide the window). */
+    suspend fun followPath(from: CursorPoint, to: CursorPoint, durationMs: Long): Boolean =
+        withContext(Dispatchers.Main) {
+            cancelPendingHide()
+            if (!ensureAttached()) return@withContext false
+            setWindowAlpha(1f)
+            cursorView?.alpha = 1f
             position = to
             animateValue(durationMs.coerceAtLeast(1L)) { t ->
-                view.cursor = CursorPoint(
-                    from.x + (to.x - from.x) * t,
-                    from.y + (to.y - from.y) * t,
+                placeAt(
+                    CursorPoint(
+                        from.x + (to.x - from.x) * t,
+                        from.y + (to.y - from.y) * t,
+                    ),
                 )
-                view.invalidate()
             }
-            view.cursor = to
-            view.invalidate()
+            placeAt(to)
+            true
         }
-    }
 
-    /** Click pulse ring at the current cursor position. Non-blocking. */
     fun pulse() {
         mainHandler.post {
-            val view = cursorView ?: return@post
             if (!ensureAttached()) return@post
-            val density = context.resources.displayMetrics.density
+            val view = cursorView ?: return@post
             ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 320L
                 interpolator = DecelerateInterpolator()
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
-                    view.pulseRadius = (6f + 26f * t) * density
-                    view.pulseAlpha = ((1f - t) * 200f).toInt()
+                    view.pulseRadius = (8f + 30f * t) * density
+                    view.pulseAlpha = ((1f - t) * 220f).toInt()
                     view.invalidate()
                 }
                 start()
@@ -270,8 +400,38 @@ class CursorOverlay(private val context: Context) {
         }
     }
 
-    /** Fade out after [delayMs] idle; any new move cancels the pending hide. */
-    fun scheduleHide(delayMs: Long = 1_600L) {
+    private fun setWindowAlpha(alpha: Float) {
+        val view = cursorView ?: return
+        val params = layoutParams ?: return
+        params.alpha = alpha
+        runCatching { windowManager?.updateViewLayout(view, params) }
+    }
+
+    /**
+     * Run [block] (a dispatchGesture) with the cursor window fully transparent,
+     * so the gesture is never under a visible overlay. Restores alpha after,
+     * including on cancellation (STOP).
+     */
+    suspend fun <T> withHiddenForGesture(block: suspend () -> T): T {
+        withContext(Dispatchers.Main) {
+            cancelPendingHide()
+            setWindowAlpha(0f)
+            cursorView?.alpha = 0f
+        }
+        // Let the window manager apply the alpha before injecting the gesture.
+        delay(60L)
+        try {
+            return block()
+        } finally {
+            withContext(Dispatchers.Main) {
+                setWindowAlpha(1f)
+                cursorView?.alpha = 1f
+                position?.let { placeAt(it) }
+            }
+        }
+    }
+
+    fun scheduleHide(delayMs: Long = CursorMotion.IDLE_HIDE_DELAY_MS) {
         mainHandler.post {
             cancelPendingHide()
             val runnable = Runnable { fadeOut() }
@@ -280,19 +440,18 @@ class CursorOverlay(private val context: Context) {
         }
     }
 
-    /** Hide immediately (task end/cancel/service destroy). Safe from any thread. */
     fun hideNow() {
         mainHandler.post {
             cancelPendingHide()
             animator?.cancel()
             animator = null
+            setWindowAlpha(0f)
             cursorView?.alpha = 0f
-            cursorView?.cursor = null
+            cursorView?.tipLocal = null
             cursorView?.invalidate()
         }
     }
 
-    /** Remove the overlay window entirely (service disconnect/destroy). */
     fun detach() {
         mainHandler.post {
             cancelPendingHide()
@@ -300,10 +459,10 @@ class CursorOverlay(private val context: Context) {
             animator = null
             val view = cursorView
             cursorView = null
+            layoutParams = null
             position = null
-            if (view != null) {
-                runCatching { windowManager?.removeView(view) }
-            }
+            isAttached = false
+            if (view != null) runCatching { windowManager?.removeView(view) }
             windowManager = null
         }
     }
@@ -311,11 +470,13 @@ class CursorOverlay(private val context: Context) {
     private fun fadeOut() {
         val view = cursorView ?: return
         ValueAnimator.ofFloat(view.alpha, 0f).apply {
-            duration = 260L
+            duration = 300L
             addUpdateListener { anim ->
-                view.alpha = anim.animatedValue as Float
-                if (view.alpha <= 0.01f) {
-                    view.cursor = null
+                val a = anim.animatedValue as Float
+                view.alpha = a
+                setWindowAlpha(a)
+                if (a <= 0.01f) {
+                    view.tipLocal = null
                     view.invalidate()
                 }
             }
@@ -328,12 +489,10 @@ class CursorOverlay(private val context: Context) {
         hideRunnable = null
     }
 
-    /** Run a 0..1 animator on the main thread; coroutine cancellation cancels it. */
     private suspend fun animateValue(durationMs: Long, onFrame: (Float) -> Unit) {
         suspendCancellableCoroutine { cont ->
             val anim = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
-                // Easing lives in CursorMotion.interpolate; keep animator linear.
                 interpolator = LinearInterpolator()
                 addUpdateListener { onFrame(it.animatedValue as Float) }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
@@ -348,11 +507,15 @@ class CursorOverlay(private val context: Context) {
             }
             animator?.cancel()
             animator = anim
-            cont.invokeOnCancellation {
-                mainHandler.post { anim.cancel() }
-            }
+            cont.invokeOnCancellation { mainHandler.post { anim.cancel() } }
             anim.start()
         }
         if (Thread.currentThread().isInterrupted) throw CancellationException("Cursor animation interrupted")
+    }
+
+    companion object {
+        const val WINDOW_DP = 96f
+        const val TIP_X_DP = 48f
+        const val TIP_Y_DP = 40f
     }
 }

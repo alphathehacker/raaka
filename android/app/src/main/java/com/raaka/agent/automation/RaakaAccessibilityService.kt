@@ -12,8 +12,6 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -168,120 +166,222 @@ class RaakaAccessibilityService : AccessibilityService() {
         resourceId: String? = null,
     ): TapElementOutcome {
         val root = rootInActiveWindow ?: return TapElementOutcome(false, TapMethod.FAILED)
+        val toRelease = mutableListOf<AccessibilityNodeInfo>()
         try {
             val target = findMatchingNode(root, bounds, text, contentDescription, resourceId)
-                ?: return TapElementOutcome(false, TapMethod.FAILED)
-            try {
-                if (target.isPassword || !target.isEnabled) {
-                    return TapElementOutcome(false, TapMethod.FAILED)
-                }
-                val rect = Rect()
-                target.getBoundsInScreen(rect)
-                val liveBounds = UiBounds(rect.left, rect.top, rect.right, rect.bottom)
-                val (screenW, screenH) = getScreenDimensions()
-                val center = CursorMotion.boundsCenterClamped(liveBounds, screenW, screenH)
-                    ?: CursorMotion.boundsCenterClamped(bounds, screenW, screenH)
-                if (center != null) cursor.moveTo(center)
-
-                var focusAttempted = false
-                if (CursorMotion.shouldAttemptFocus(target.isEditable, target.isPassword)) {
-                    focusAttempted = true
-                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                }
-
-                var clickable: AccessibilityNodeInfo? = target
-                val needsRelease = mutableListOf<AccessibilityNodeInfo>()
-                var clickAccepted = false
-                try {
-                    while (clickable != null && !clickable.isClickable) {
-                        val parent = clickable.parent
-                        if (parent != null) needsRelease.add(parent)
-                        clickable = parent
-                    }
-                    if (clickable != null && clickable.isEnabled) {
-                        clickAccepted = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    }
-                } finally {
-                    needsRelease.forEach { safeRecycle(it) }
-                }
-
-                if (clickAccepted) {
-                    cursor.pulse()
-                    cursor.scheduleHide()
-                    return TapElementOutcome(true, TapMethod.ACCESSIBILITY_CLICK, focusAttempted)
-                }
-
-                if (!CursorMotion.shouldGestureFallback(clickAccepted, center != null)) {
-                    cursor.scheduleHide()
-                    return TapElementOutcome(false, TapMethod.FAILED, focusAttempted)
-                }
-
-                // Real gesture tap at the cursor position: this is what focuses
-                // search fields that ignore ACTION_CLICK.
-                cursor.pulse()
-                val gestureOk = tapCoordinatesGesture(center!!.x, center.y, 90L)
-                if (gestureOk && CursorMotion.shouldAttemptFocus(target.isEditable, target.isPassword)) {
-                    focusAttempted = true
-                    runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
-                }
-                cursor.scheduleHide()
+                ?: return TapElementOutcome(false, TapMethod.FAILED, overlayAttached = cursor.isAttached)
+            if (target !== root) toRelease.add(target)
+            if (target.isPassword || !target.isEnabled) {
                 return TapElementOutcome(
-                    ok = gestureOk,
-                    method = when {
-                        !gestureOk -> TapMethod.FAILED
-                        focusAttempted -> TapMethod.FOCUS_AND_GESTURE
-                        else -> TapMethod.GESTURE_FALLBACK
-                    },
-                    focusAttempted = focusAttempted,
+                    false, TapMethod.FAILED,
+                    nodeClickable = target.isClickable, nodeEditable = target.isEditable,
+                    nodeFocused = target.isFocused, boundsUsed = boundsOf(target),
                 )
-            } finally {
-                if (target !== root) safeRecycle(target)
             }
+            // Editable descendant (search container -> inner EditText) for focus.
+            var editableNode: AccessibilityNodeInfo? = if (target.isEditable) target else null
+            var editableDescendantUsed = false
+            if (editableNode == null) {
+                editableNode = findEditableDescendant(target, maxDepth = 3)
+                if (editableNode != null) {
+                    editableDescendantUsed = true
+                    toRelease.add(editableNode)
+                }
+            }
+            // Clickable-ancestor chain: target, parent, grandparent, ...
+            val chain = mutableListOf(target)
+            var cursorNode: AccessibilityNodeInfo? = target
+            while (cursorNode != null && chain.size < 8) {
+                val parent = cursorNode.parent ?: break
+                toRelease.add(parent)
+                chain.add(parent)
+                cursorNode = parent
+            }
+            val ancestorIndex = CursorMotion.chooseClickableAncestor(chain.map { flagsOf(it) })
+            val clickNode = if (ancestorIndex >= 0) chain[ancestorIndex] else null
+            val ancestorUsed = ancestorIndex > 0
+            val boundsUsed = boundsOf(clickNode ?: target) ?: bounds
+            val (screenW, screenH) = getScreenDimensions()
+            val center = CursorMotion.boundsCenterClamped(boundsUsed, screenW, screenH)
+                ?: CursorMotion.boundsCenterClamped(boundsOf(target), screenW, screenH)
+            val overlayAttached = if (center != null) cursor.moveTo(center) else cursor.isAttached
+
+            var focusAttempted = false
+            val focusNode = editableNode
+            if (focusNode != null && CursorMotion.shouldAttemptFocus(focusNode.isEditable, focusNode.isPassword)) {
+                focusAttempted = true
+                runCatching { focusNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            }
+
+            val clickAccepted = clickNode != null &&
+                runCatching { clickNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            val diag = { method: TapMethod, ok: Boolean, gestureCompleted: Boolean? ->
+                TapElementOutcome(
+                    ok = ok, method = method, focusAttempted = focusAttempted,
+                    overlayAttached = overlayAttached, gestureCompleted = gestureCompleted,
+                    nodeClickable = target.isClickable, nodeEditable = target.isEditable,
+                    nodeFocused = target.isFocused, boundsUsed = boundsUsed,
+                    ancestorUsed = ancestorUsed, editableDescendantUsed = editableDescendantUsed,
+                )
+            }
+            if (clickAccepted) {
+                cursor.pulse()
+                cursor.scheduleHide()
+                return diag(TapMethod.ACCESSIBILITY_CLICK, true, null)
+            }
+            if (!CursorMotion.shouldGestureFallback(clickAccepted, center != null)) {
+                cursor.scheduleHide()
+                return diag(TapMethod.FAILED, false, null)
+            }
+            // Real gesture tap, cursor window hidden so anti-tapjacking
+            // cannot cancel it. This focuses fields ignoring ACTION_CLICK.
+            cursor.pulse()
+            val gestureOk = cursor.withHiddenForGesture {
+                tapCoordinatesGesture(center!!.x, center.y, 120L)
+            }
+            if (gestureOk && focusNode != null &&
+                CursorMotion.shouldAttemptFocus(focusNode.isEditable, focusNode.isPassword)
+            ) {
+                focusAttempted = true
+                runCatching { focusNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            }
+            cursor.scheduleHide()
+            return diag(
+                when {
+                    !gestureOk -> TapMethod.FAILED
+                    focusAttempted -> TapMethod.FOCUS_AND_GESTURE
+                    else -> TapMethod.GESTURE_FALLBACK
+                },
+                gestureOk,
+                gestureOk,
+            )
         } catch (cancel: CancellationException) {
             cursor.hideNow()
             throw cancel
         } finally {
+            toRelease.forEach { if (it !== root) safeRecycle(it) }
             safeRecycle(root)
         }
     }
 
+    /**
+     * Type via ACTION_SET_TEXT (replace semantics, as before). Chain:
+     * resolve editable node (selector / focused / editable descendant /
+     * first editable when unfocused) -> focus -> SET_TEXT -> on rejection,
+     * re-find the focused editable node and SET_TEXT once more. Never
+     * clipboard paste (would clobber the user's clipboard), never password.
+     */
     suspend fun typeTextIntoNode(
         textToType: String,
         bounds: UiBounds?,
         resourceId: String? = null,
         hintText: String? = null,
-    ): Boolean {
-        val root = rootInActiveWindow ?: return false
+    ): TypeTextOutcome {
+        val root = rootInActiveWindow ?: return TypeTextOutcome(false)
+        val toRelease = mutableListOf<AccessibilityNodeInfo>()
         try {
-            val target = if (bounds != null || !resourceId.isNullOrBlank() || !hintText.isNullOrBlank()) {
+            var target = if (bounds != null || !resourceId.isNullOrBlank() || !hintText.isNullOrBlank()) {
                 findMatchingNode(root, bounds, hintText, null, resourceId)
             } else {
                 root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            } ?: return false
-            try {
-                // Hard safety check: refuse typing into password fields under all circumstances.
-                if (target.isPassword || !target.isEditable || !target.isEnabled) {
-                    return false
+            }
+            if (target != null && target !== root) toRelease.add(target)
+            var editableDescendantUsed = false
+            if (target != null && !target.isEditable) {
+                val descendant = findEditableDescendant(target, maxDepth = 3)
+                if (descendant != null) {
+                    editableDescendantUsed = true
+                    toRelease.add(descendant)
+                    target = descendant
                 }
-                val rect = Rect()
-                target.getBoundsInScreen(rect)
-                val (screenW, screenH) = getScreenDimensions()
-                CursorMotion.boundsCenterClamped(
-                    UiBounds(rect.left, rect.top, rect.right, rect.bottom), screenW, screenH,
-                )?.let { cursor.moveTo(it) }
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            if (target == null) {
+                // Nothing focused/selected: first visible editable field.
+                target = findEditableDescendant(root, maxDepth = UiTreeBuilder.DEFAULT_MAX_DEPTH)
+                if (target != null) {
+                    editableDescendantUsed = true
+                    if (target !== root) toRelease.add(target)
+                }
+            }
+            val node = target ?: return TypeTextOutcome(false, overlayAttached = cursor.isAttached)
+            if (!CursorMotion.canTypeInto(flagsOf(node))) {
+                return TypeTextOutcome(
+                    false, overlayAttached = cursor.isAttached,
+                    nodeEditable = node.isEditable, nodeFocused = node.isFocused,
+                    boundsUsed = boundsOf(node), editableDescendantUsed = editableDescendantUsed,
+                )
+            }
+            val (screenW, screenH) = getScreenDimensions()
+            val overlayAttached = CursorMotion.boundsCenterClamped(boundsOf(node), screenW, screenH)
+                ?.let { cursor.moveTo(it) } ?: cursor.isAttached
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            fun setText(n: AccessibilityNodeInfo): Boolean {
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
                 }
-                val typed = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                cursor.scheduleHide()
-                return typed
-            } finally {
-                if (target !== root) safeRecycle(target)
+                return runCatching { n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+                    .getOrDefault(false)
             }
+            var method = "set_text"
+            var typed = setText(node)
+            if (CursorMotion.typingNextStep(typed, alreadyRetried = false) == "refocus_and_set_text") {
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null) {
+                    if (focused !== root) toRelease.add(focused)
+                    if (CursorMotion.canTypeInto(flagsOf(focused))) {
+                        runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                        typed = setText(focused)
+                        if (typed) method = "set_text_refocus"
+                    }
+                }
+            }
+            cursor.scheduleHide()
+            return TypeTextOutcome(
+                ok = typed,
+                method = if (typed) method else "failed",
+                overlayAttached = overlayAttached,
+                nodeEditable = node.isEditable,
+                nodeFocused = node.isFocused,
+                boundsUsed = boundsOf(node),
+                editableDescendantUsed = editableDescendantUsed,
+            )
+        } catch (cancel: CancellationException) {
+            cursor.hideNow()
+            throw cancel
         } finally {
+            toRelease.forEach { if (it !== root) safeRecycle(it) }
             safeRecycle(root)
         }
+    }
+
+    private fun flagsOf(node: AccessibilityNodeInfo): TapNodeFlags = TapNodeFlags(
+        clickable = node.isClickable,
+        editable = node.isEditable,
+        enabled = node.isEnabled,
+        isPassword = node.isPassword,
+    )
+
+    private fun boundsOf(node: AccessibilityNodeInfo?): UiBounds? {
+        if (node == null) return null
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        return UiBounds(rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    /** First enabled, non-password editable descendant within [maxDepth]. */
+    private fun findEditableDescendant(node: AccessibilityNodeInfo, maxDepth: Int): AccessibilityNodeInfo? {
+        if (maxDepth < 0) return null
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (CursorMotion.canTypeInto(flagsOf(child)) && child.isVisibleToUser) return child
+            val found = findEditableDescendant(child, maxDepth - 1)
+            if (found != null) {
+                if (child !== found) safeRecycle(child)
+                return found
+            }
+            safeRecycle(child)
+        }
+        return null
     }
 
     suspend fun scrollSemantic(forward: Boolean): Boolean {
@@ -312,16 +412,18 @@ class RaakaAccessibilityService : AccessibilityService() {
 
     fun pressHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
 
-    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 80L): Boolean {
-        if (x < 0f || y < 0f) return false
+    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 80L): GestureOutcome {
+        if (x < 0f || y < 0f) return GestureOutcome(false, overlayAttached = cursor.isAttached)
         val (screenW, screenH) = getScreenDimensions()
         val target = CursorMotion.clampToScreen(CursorPoint(x, y), screenW, screenH)
         try {
-            cursor.moveTo(target)
+            val overlayAttached = cursor.moveTo(target)
             cursor.pulse()
-            val ok = tapCoordinatesGesture(target.x, target.y, durationMs)
+            val ok = cursor.withHiddenForGesture {
+                tapCoordinatesGesture(target.x, target.y, durationMs)
+            }
             cursor.scheduleHide()
-            return ok
+            return GestureOutcome(ok, overlayAttached = overlayAttached, gestureCompleted = ok)
         } catch (cancel: CancellationException) {
             cursor.hideNow()
             throw cancel
@@ -340,28 +442,30 @@ class RaakaAccessibilityService : AccessibilityService() {
         endX: Float,
         endY: Float,
         durationMs: Long = 350L,
-    ): Boolean {
-        if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) return false
+    ): GestureOutcome {
+        if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) {
+            return GestureOutcome(false, overlayAttached = cursor.isAttached)
+        }
         val (screenW, screenH) = getScreenDimensions()
         val from = CursorMotion.clampToScreen(CursorPoint(startX, startY), screenW, screenH)
         val to = CursorMotion.clampToScreen(CursorPoint(endX, endY), screenW, screenH)
         val gestureDuration = durationMs.coerceIn(50L, 3_000L)
         try {
-            cursor.moveTo(from)
+            val overlayAttached = cursor.moveTo(from)
+            cursor.pulse()
             val path = Path().apply {
                 moveTo(from.x, from.y)
                 lineTo(to.x, to.y)
             }
             val stroke = GestureDescription.StrokeDescription(path, 0L, gestureDuration)
-            // Cursor rides along the gesture path so scrolling/clicking is visible.
-            val ok = coroutineScope {
-                val follow = async { cursor.followPath(from, to, gestureDuration) }
-                val dispatched = dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
-                follow.await()
-                dispatched
+            // Cursor window hidden during the gesture (anti-tapjacking);
+            // it reappears at the swipe end point afterwards.
+            val ok = cursor.withHiddenForGesture {
+                dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
             }
+            cursor.moveTo(to, durationMs = 1L)
             cursor.scheduleHide()
-            return ok
+            return GestureOutcome(ok, overlayAttached = overlayAttached, gestureCompleted = ok)
         } catch (cancel: CancellationException) {
             cursor.hideNow()
             throw cancel

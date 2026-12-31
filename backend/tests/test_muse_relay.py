@@ -598,3 +598,87 @@ def test_muse_dispatch_multiple_devices_requires_device_id(dev_settings):
                 assert data["device_id"] == "android-device-002"
                 assert data["origin"] == "muse_dispatch"
                 assert data["claim_id"]
+
+
+def test_relay_action_result_data_passthrough_with_diagnostics(dev_settings):
+    """Android diagnostics in result `data` must reach Muse via last_result/history."""
+    app = create_app(_settings(dev_settings))
+    with TestClient(app) as client:
+        _activate_muse(client)
+        with client.websocket_connect("/ws/device", headers=DEVICE_HEADERS) as ws:
+            session_id = _register_and_start(client, ws, task_id="relay-data")
+            claim_id = _claim(client, "relay-data")["claim_id"]
+
+            posted = client.post(
+                "/api/v1/muse-relay/tasks/relay-data/actions",
+                headers=RELAY_HEADERS,
+                json={
+                    "claim_id": claim_id,
+                    "action": "tap_element",
+                    "arguments": {"text": "Settings"},
+                    "state_id": "state-1",
+                },
+            )
+            assert posted.status_code == 200, posted.text
+            action_env, action_payload = parse_envelope(ws.receive_text())
+            assert action_payload.action == AndroidActionType.TAP_ELEMENT
+            _send_result(
+                ws,
+                action_payload.action_id,
+                action_payload.action,
+                _screen("state-2"),
+                data={
+                    "overlay_attached": True,
+                    "gesture_completed": False,
+                    "tap_method": "gesture_fallback",
+                    "bounds_used": {"left": 10, "top": 20, "right": 300, "bottom": 120},
+                    "ancestor_used": True,
+                    # Must never be echoed back:
+                    "base64": "ZmFrZQ==",
+                    "password": "hunter2",
+                    "nested": {"otp_code": "123456", "node_clickable": False},
+                    "long_note": "x" * 5000,
+                },
+                session_id=session_id,
+                task_id="relay-data",
+            )
+            state = _get_state(client, "relay-data", claim_id)
+            data = state["last_result"]["data"]
+            assert data["overlay_attached"] is True
+            assert data["gesture_completed"] is False
+            assert data["tap_method"] == "gesture_fallback"
+            assert data["bounds_used"] == {"left": 10, "top": 20, "right": 300, "bottom": 120}
+            assert data["ancestor_used"] is True
+            assert "base64" not in data
+            assert "password" not in data
+            assert data["nested"] == {"node_clickable": False}
+            assert len(data["long_note"]) < 600
+            assert data["long_note"].endswith("[truncated]")
+            # History carries the same sanitized diagnostics.
+            tap_history = [h for h in state["history"] if h["action"] == "tap_element"]
+            assert tap_history and tap_history[-1]["data"]["tap_method"] == "gesture_fallback"
+
+
+def test_sanitize_result_data_caps_oversized_payload():
+    from raaka_backend.muse_relay import _sanitize_result_data
+
+    big = {
+        "overlay_attached": True,
+        "gesture_completed": True,
+        "nodes": [{"id": f"@e{i}", "text": "y" * 400} for i in range(200)],
+        "screenshot_base64": "ZmFrZQ==",
+        "api_token": "should-not-echo",
+        "weird": object(),
+        "nan_value": float("nan"),
+    }
+    out = _sanitize_result_data(big)
+    assert out["overlay_attached"] is True
+    assert out["gesture_completed"] is True
+    assert "screenshot_base64" not in out
+    assert "api_token" not in out
+    assert out["weird"] is None
+    assert out["nan_value"] is None
+    # Oversized nodes list dropped by name, small diagnostics kept.
+    assert "nodes" not in out
+    assert out["_truncated_keys"] == ["nodes"]
+    assert len(json.dumps(out)) <= 16_384

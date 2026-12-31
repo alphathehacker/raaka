@@ -30,10 +30,10 @@ interface AccessibilityDriver {
     fun isServiceEnabled(): Boolean
     fun observeScreen(): RawScreenObservation
     suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome
-    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean
-    suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean
+    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): GestureOutcome
+    suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): GestureOutcome
     suspend fun scrollSemantic(forward: Boolean): Boolean
-    suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean
+    suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): TypeTextOutcome
     fun pressBack(): Boolean
     fun pressHome(): Boolean
 }
@@ -58,17 +58,17 @@ class LiveAccessibilityDriver : AccessibilityDriver {
         RaakaAccessibilityService.instance?.tapElementByTarget(bounds, text, contentDescription, resourceId)
             ?: TapElementOutcome(false, TapMethod.FAILED)
 
-    override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): Boolean =
-        RaakaAccessibilityService.instance?.tapCoordinates(x, y, durationMs) ?: false
+    override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): GestureOutcome =
+        RaakaAccessibilityService.instance?.tapCoordinates(x, y, durationMs) ?: GestureOutcome(false)
 
-    override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): Boolean =
-        RaakaAccessibilityService.instance?.swipe(startX, startY, endX, endY, durationMs) ?: false
+    override suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): GestureOutcome =
+        RaakaAccessibilityService.instance?.swipe(startX, startY, endX, endY, durationMs) ?: GestureOutcome(false)
 
     override suspend fun scrollSemantic(forward: Boolean): Boolean =
         RaakaAccessibilityService.instance?.scrollSemantic(forward) ?: false
 
-    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): Boolean =
-        RaakaAccessibilityService.instance?.typeTextIntoNode(text, bounds, resourceId, hintText) ?: false
+    override suspend fun typeText(text: String, bounds: UiBounds?, resourceId: String?, hintText: String?): TypeTextOutcome =
+        RaakaAccessibilityService.instance?.typeTextIntoNode(text, bounds, resourceId, hintText) ?: TypeTextOutcome(false)
 
     override fun pressBack(): Boolean = RaakaAccessibilityService.instance?.pressBack() ?: false
     override fun pressHome(): Boolean = RaakaAccessibilityService.instance?.pressHome() ?: false
@@ -501,12 +501,12 @@ class AndroidController(
                 durationMs = elapsedMs(),
                 retryable = true,
                 screenState = fresh.state,
+                data = tapDiagnostics(outcome),
             )
         }
         return finishWithVerification(request, previous, elapsedMs, buildJsonObject {
             put("tapped_element_id", node.elementId)
-            put("tap_method", outcome.method.wire)
-            put("focus_attempted", outcome.focusAttempted)
+            tapDiagnostics(outcome).forEach { (k, v) -> put(k, v) }
         })
     }
 
@@ -531,7 +531,7 @@ class AndroidController(
             )
         }
         val dispatched = accessibility.tapCoordinates(x, y, durationMs)
-        if (!dispatched) {
+        if (!dispatched.ok) {
             return errorResult(
                 request = request,
                 code = ErrorCode.INTERNAL_ERROR,
@@ -539,11 +539,13 @@ class AndroidController(
                 durationMs = elapsedMs(),
                 retryable = true,
                 screenState = captureFreshState().state,
+                data = gestureDiagnostics(dispatched),
             )
         }
         return finishWithVerification(request, previous, elapsedMs, buildJsonObject {
             put("x", x)
             put("y", y)
+            gestureDiagnostics(dispatched).forEach { (k, v) -> put(k, v) }
         })
     }
 
@@ -569,7 +571,7 @@ class AndroidController(
             )
         }
         val dispatched = accessibility.swipe(x1, y1, x2, y2, durationMs)
-        if (!dispatched) {
+        if (!dispatched.ok) {
             return errorResult(
                 request = request,
                 code = ErrorCode.INTERNAL_ERROR,
@@ -577,6 +579,7 @@ class AndroidController(
                 durationMs = elapsedMs(),
                 retryable = true,
                 screenState = captureFreshState().state,
+                data = gestureDiagnostics(dispatched),
             )
         }
         return finishWithVerification(request, previous, elapsedMs, buildJsonObject {
@@ -584,6 +587,7 @@ class AndroidController(
             put("start_y", y1)
             put("end_x", x2)
             put("end_y", y2)
+            gestureDiagnostics(dispatched).forEach { (k, v) -> put(k, v) }
         })
     }
 
@@ -613,10 +617,10 @@ class AndroidController(
             val w = previous.state.widthPx.toFloat()
             val h = previous.state.heightPx.toFloat()
             scrolled = when (direction) {
-                "down", "forward" -> accessibility.swipe(w / 2f, h * 0.72f, w / 2f, h * 0.28f, 350L)
-                "up", "backward" -> accessibility.swipe(w / 2f, h * 0.28f, w / 2f, h * 0.72f, 350L)
-                "right" -> accessibility.swipe(w * 0.80f, h / 2f, w * 0.20f, h / 2f, 350L)
-                "left" -> accessibility.swipe(w * 0.20f, h / 2f, w * 0.80f, h / 2f, 350L)
+                "down", "forward" -> accessibility.swipe(w / 2f, h * 0.72f, w / 2f, h * 0.28f, 350L).ok
+                "up", "backward" -> accessibility.swipe(w / 2f, h * 0.28f, w / 2f, h * 0.72f, 350L).ok
+                "right" -> accessibility.swipe(w * 0.80f, h / 2f, w * 0.20f, h / 2f, 350L).ok
+                "left" -> accessibility.swipe(w * 0.20f, h / 2f, w * 0.80f, h / 2f, 350L).ok
                 else -> false
             }
         }
@@ -685,18 +689,20 @@ class AndroidController(
             resourceId = node?.resourceId?.ifBlank { resourceId } ?: resourceId,
             hintText = node?.text?.takeIf { it.isNotBlank() },
         )
-        if (!typed) {
+        if (!typed.ok) {
             return errorResult(
                 request = request,
                 code = ErrorCode.INTERNAL_ERROR,
                 message = "Android rejected text entry (node may be read-only, unfocused, or protected).",
                 durationMs = elapsedMs(),
                 screenState = captureFreshState().state,
+                data = typeDiagnostics(typed),
             )
         }
         return finishWithVerification(request, previous, elapsedMs, buildJsonObject {
             put("typed_length", text.length)
             elementId?.let { put("element_id", it) }
+            typeDiagnostics(typed).forEach { (k, v) -> put(k, v) }
         })
     }
 
@@ -847,6 +853,41 @@ class AndroidController(
         if (postActionSettleMs > 0L) delay(postActionSettleMs)
     }
 
+    private fun tapDiagnostics(outcome: TapElementOutcome): JsonObject = buildJsonObject {
+        put("tap_method", outcome.method.wire)
+        put("focus_attempted", outcome.focusAttempted)
+        put("overlay_attached", outcome.overlayAttached)
+        outcome.gestureCompleted?.let { put("gesture_completed", it) }
+        put("node_clickable", outcome.nodeClickable)
+        put("node_editable", outcome.nodeEditable)
+        put("node_focused", outcome.nodeFocused)
+        put("ancestor_used", outcome.ancestorUsed)
+        put("editable_descendant_used", outcome.editableDescendantUsed)
+        outcome.boundsUsed?.let { b ->
+            put("bounds_used", buildJsonObject {
+                put("left", b.left); put("top", b.top); put("right", b.right); put("bottom", b.bottom)
+            })
+        }
+    }
+
+    private fun gestureDiagnostics(outcome: GestureOutcome): JsonObject = buildJsonObject {
+        put("overlay_attached", outcome.overlayAttached)
+        outcome.gestureCompleted?.let { put("gesture_completed", it) }
+    }
+
+    private fun typeDiagnostics(outcome: TypeTextOutcome): JsonObject = buildJsonObject {
+        put("type_method", outcome.method)
+        put("overlay_attached", outcome.overlayAttached)
+        put("node_editable", outcome.nodeEditable)
+        put("node_focused", outcome.nodeFocused)
+        put("editable_descendant_used", outcome.editableDescendantUsed)
+        outcome.boundsUsed?.let { b ->
+            put("bounds_used", buildJsonObject {
+                put("left", b.left); put("top", b.top); put("right", b.right); put("bottom", b.bottom)
+            })
+        }
+    }
+
     private fun errorResult(
         request: ActionRequestPayload,
         code: ErrorCode,
@@ -856,6 +897,7 @@ class AndroidController(
         uncertain: Boolean = false,
         executed: Boolean = false,
         screenState: ScreenStatePayload? = null,
+        data: JsonObject = buildJsonObject {},
     ): ActionResultPayload = ActionResultPayload(
         actionId = request.actionId,
         action = request.action,
@@ -863,6 +905,7 @@ class AndroidController(
         executed = executed,
         durationMs = durationMs,
         screenState = screenState,
+        data = data,
         error = ErrorPayload(
             code = code,
             message = message,
