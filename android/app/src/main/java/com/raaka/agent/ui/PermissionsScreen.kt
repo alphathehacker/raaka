@@ -25,6 +25,8 @@ fun PermissionsScreen(
     accessibilityEnabled: Boolean,
     captureState: CaptureConsentState,
     notificationsGranted: Boolean,
+    notificationAccessGranted: Boolean,
+    onOpenNotificationAccessSettings: () -> Unit,
     microphoneGranted: Boolean,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestScreenCapture: () -> Unit,
@@ -86,6 +88,18 @@ fun PermissionsScreen(
                 "There is ZERO always-on listening, ZERO wake-word detection, and audio recordings are not retained.",
             primaryLabel = if (microphoneGranted) null else "Allow Microphone",
             onPrimaryClick = onRequestMicrophone,
+        )
+
+        PermissionCard(
+            title = "5. Notification Access (awareness)",
+            status = if (notificationAccessGranted) "ENABLED" else "NOT ENABLED",
+            statusPositive = notificationAccessGranted,
+            detail = "Lets Muse see new notifications (app, title, text) so it knows " +
+                "what arrived without opening apps. OTP/password/banking codes are " +
+                "redacted before sending. Turn off anytime here or via the " +
+                "Notification awareness toggle in Settings.",
+            primaryLabel = if (notificationAccessGranted) null else "Open Notification Access Settings",
+            onPrimaryClick = onOpenNotificationAccessSettings,
         )
 
         OutlinedButton(onClick = onBack, modifier = Modifier.padding(top = 6.dp)) {

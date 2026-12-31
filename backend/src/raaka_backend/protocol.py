@@ -31,6 +31,8 @@ class MessageType(StrEnum):
     CONTROLLER_ACTION = "controller.action"
     CONTROLLER_RESULT = "controller.result"
     SCREEN_STATE = "screen.state"
+    SCREEN_STATE_UPDATE = "screen.state_update"
+    NOTIFICATION_UPDATE = "notification.update"
     VERIFICATION_RESULT = "verification.result"
     TASK_START = "task.start"
     TASK_STATUS = "task.status"
@@ -85,6 +87,8 @@ class AndroidActionType(StrEnum):
     PRESS_HOME = "press_home"
     WAIT = "wait"
     VERIFY_SCREEN_STATE = "verify_screen_state"
+    GET_CLIPBOARD = "get_clipboard"
+    SET_CLIPBOARD = "set_clipboard"
 
 
 class DeviceCapabilities(_WireModel):
@@ -141,6 +145,50 @@ class ScreenStatePayload(_WireModel):
     captured_at: str = Field(min_length=1, max_length=64)
     tree_summary: str = ""
     has_screenshot: bool = False
+
+
+class ScreenNodeSummary(_WireModel):
+    """One actionable node in a continuous screen update (bounds + labels)."""
+
+    element_id: str = Field(default="", max_length=32)
+    text: str = Field(default="", max_length=200)
+    content_description: str = Field(default="", max_length=200)
+    resource_id: str = Field(default="", max_length=160)
+    class_name: str = Field(default="", max_length=128)
+    left: int = 0
+    top: int = 0
+    right: int = 0
+    bottom: int = 0
+    clickable: bool = False
+    editable: bool = False
+    scrollable: bool = False
+    focused: bool = False
+
+
+class ScreenStateUpdatePayload(_WireModel):
+    """Continuous screen-awareness update (tree summary only, never a screenshot).
+
+    Redacted/secure screens carry package/activity only: the Android client
+    sends an empty tree_summary and the backend re-clears it on store.
+    """
+
+    state_id: str = Field(min_length=1, max_length=128)
+    package_name: str = Field(default="", max_length=256)
+    activity_name: str | None = Field(default=None, max_length=256)
+    width_px: int = Field(ge=0)
+    height_px: int = Field(ge=0)
+    orientation: Literal["portrait", "landscape", "unknown"] = "unknown"
+    is_secure: bool = False
+    redacted: bool = False
+    captured_at: str = Field(min_length=1, max_length=64)
+    tree_summary: str = Field(default="", max_length=4000)
+    node_count: int = Field(default=0, ge=0, le=500)
+    truncated: bool = False
+    redacted_node_count: int = Field(default=0, ge=0, le=500)
+    summary_hash: str = Field(default="", max_length=128)
+    # Capped actionable nodes so Muse can act immediately from latest-screen
+    # without an extra get_accessibility_tree roundtrip. Empty when redacted.
+    nodes: list[ScreenNodeSummary] = Field(default_factory=list, max_length=60)
 
 
 class ActionRequestPayload(_WireModel):
@@ -239,6 +287,17 @@ class ProtocolEnvelope(_WireModel):
         return value
 
 
+
+class NotificationUpdatePayload(_WireModel):
+    """One posted notification (title/text capped + OTP-redacted on device and server)."""
+
+    package_name: str = Field(max_length=256)
+    app_name: str = Field(default="", max_length=128)
+    title: str = Field(default="", max_length=300)
+    text: str = Field(default="", max_length=300)
+    posted_at: str = Field(default="", max_length=64)
+
+
 PAYLOAD_MODELS: dict[MessageType, type[_WireModel]] = {
     MessageType.DEVICE_REGISTER: DeviceRegisterPayload,
     MessageType.DEVICE_REGISTERED: DeviceRegisteredPayload,
@@ -248,6 +307,8 @@ PAYLOAD_MODELS: dict[MessageType, type[_WireModel]] = {
     MessageType.CONTROLLER_ACTION: ActionRequestPayload,
     MessageType.CONTROLLER_RESULT: ActionResultPayload,
     MessageType.SCREEN_STATE: ScreenStatePayload,
+    MessageType.SCREEN_STATE_UPDATE: ScreenStateUpdatePayload,
+    MessageType.NOTIFICATION_UPDATE: NotificationUpdatePayload,
     MessageType.VERIFICATION_RESULT: VerificationResultPayload,
     MessageType.TASK_START: TaskStartPayload,
     MessageType.TASK_STATUS: TaskStatusPayload,

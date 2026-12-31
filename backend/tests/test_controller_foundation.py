@@ -17,9 +17,9 @@ from raaka_backend.session import SessionManager
 from conftest import FIXTURES_DIR
 
 
-def test_supported_actions_matches_all_14_phase_2_actions():
+def test_supported_actions_matches_all_16_actions():
     actions = AndroidControllerFoundation.supported_actions()
-    assert len(actions) == 14
+    assert len(actions) == 16
     expected = {
         "get_screen_state",
         "capture_screenshot",
@@ -35,6 +35,8 @@ def test_supported_actions_matches_all_14_phase_2_actions():
         "press_home",
         "wait",
         "verify_screen_state",
+        "get_clipboard",
+        "set_clipboard",
     }
     assert set(actions) == expected
 

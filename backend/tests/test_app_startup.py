@@ -25,7 +25,7 @@ def test_health_endpoint_ok(dev_settings):
     assert body["noca_integrated"] is True
 
 
-def test_api_info_redacts_secrets_and_lists_14_actions(dev_settings):
+def test_api_info_redacts_secrets_and_lists_16_actions(dev_settings):
     app = create_app(dev_settings)
     with TestClient(app) as client:
         resp = client.get("/api/v1/info", headers={"Authorization": f"Bearer {TEST_TOKEN}"})
@@ -33,7 +33,7 @@ def test_api_info_redacts_secrets_and_lists_14_actions(dev_settings):
     data = resp.json()["data"]
     assert TEST_TOKEN not in str(data)
     assert data["config"]["auth"]["bearer_token"] == "[configured]"
-    assert len(data["supported_actions"]) == 14
+    assert len(data["supported_actions"]) == 16
     assert data["llm"]["provider"] == "gemini"
     assert data["llm"]["default_provider"] == "gemini"
     assert data["llm"]["configured"] is False

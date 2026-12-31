@@ -38,6 +38,12 @@ fun SettingsScreen(
     onOpenAiProviders: () -> Unit,
     muteCompletionVoice: Boolean,
     onMuteCompletionVoiceChange: (Boolean) -> Unit,
+    alwaysSeeScreen: Boolean,
+    onAlwaysSeeScreenChange: (Boolean) -> Unit,
+    notificationAwareness: Boolean,
+    onNotificationAwarenessChange: (Boolean) -> Unit,
+    autoConnect: Boolean,
+    onAutoConnectChange: (Boolean) -> Unit,
     onSave: (url: String, token: String, languageTag: String, speechRate: Float, speechVolume: Float) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -138,6 +144,69 @@ fun SettingsScreen(
             Switch(
                 checked = muteCompletionVoice,
                 onCheckedChange = onMuteCompletionVoiceChange,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Always see screen", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Raaka continuously watches the screen (text summary only, " +
+                        "no screenshots; password/OTP/UPI screens are redacted) so " +
+                        "Muse always knows what is open. Applies immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = alwaysSeeScreen,
+                onCheckedChange = onAlwaysSeeScreenChange,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Notification awareness", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Muse sees new notifications (app, title, text; OTP/banking " +
+                        "codes redacted). Needs Notification Access granted in " +
+                        "Permissions & Privacy. Applies immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = notificationAwareness,
+                onCheckedChange = onNotificationAwarenessChange,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Auto-connect after restart", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "After phone restart Raaka reconnects by itself if it was " +
+                        "connected. On HyperOS also allow Autostart for Raaka " +
+                        "in system settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = autoConnect,
+                onCheckedChange = onAutoConnectChange,
             )
         }
 

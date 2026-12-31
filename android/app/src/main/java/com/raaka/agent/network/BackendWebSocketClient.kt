@@ -13,6 +13,8 @@ import com.raaka.agent.data.MessageType
 import com.raaka.agent.data.ProtocolEnvelope
 import com.raaka.agent.data.RaakaJson
 import com.raaka.agent.data.ScreenStatePayload
+import com.raaka.agent.data.NotificationUpdatePayload
+import com.raaka.agent.data.ScreenStateUpdatePayload
 import com.raaka.agent.data.SettingsStore
 import com.raaka.agent.data.TaskApprovalRequestPayload
 import com.raaka.agent.data.TaskApprovalResponsePayload
@@ -119,6 +121,8 @@ class BackendWebSocketClient(
     private val actionDispatcher: ActionDispatcher,
     private val capabilitiesProvider: () -> DeviceCapabilities = { DeviceCapabilities() },
     private val onTaskHistoryUpdate: (TaskHistoryEntry) -> Unit = {},
+    private val onConnected: () -> Unit = {},
+    private val onDisconnected: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
@@ -332,6 +336,35 @@ class BackendWebSocketClient(
         ws.send(RaakaJson.encodeToString(envelope))
     }
 
+    /** Continuous screen-awareness update (tree summary + capped nodes). */
+    fun sendScreenStateUpdate(update: ScreenStateUpdatePayload) {
+        val ws = activeSocket ?: return
+        val current = _state.value
+        if (current.status != ConnectionStatus.CONNECTED) return
+        val cfg = settingsStore.load()
+        val envelope = makeEnvelope(
+            type = MessageType.SCREEN_STATE_UPDATE,
+            payload = update,
+            deviceId = cfg.deviceId,
+            sessionId = current.sessionId,
+        )
+        ws.send(RaakaJson.encodeToString(envelope))
+    }
+
+    fun sendNotificationUpdate(update: NotificationUpdatePayload) {
+        val ws = activeSocket ?: return
+        val current = _state.value
+        if (current.status != ConnectionStatus.CONNECTED) return
+        val cfg = settingsStore.load()
+        val envelope = makeEnvelope(
+            type = MessageType.NOTIFICATION_UPDATE,
+            payload = update,
+            deviceId = cfg.deviceId,
+            sessionId = current.sessionId,
+        )
+        ws.send(RaakaJson.encodeToString(envelope))
+    }
+
     fun cancelAllActiveActions(reason: String = "kill_switch_engaged"): Int {
         var count = 0
         val entries = activeActionJobs.entries.toList()
@@ -360,6 +393,7 @@ class BackendWebSocketClient(
     }
 
     fun disconnect() {
+        onDisconnected()
         RaakaAccessibilityService.hideCursor()
         manualDisconnect.set(true)
         reconnectJob?.cancel()
@@ -387,6 +421,7 @@ class BackendWebSocketClient(
                     sessionId = payload.sessionId,
                     lastError = null,
                 )
+                onConnected()
             }
 
             MessageType.HEARTBEAT_PONG -> {

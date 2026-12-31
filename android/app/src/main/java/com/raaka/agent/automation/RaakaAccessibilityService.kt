@@ -102,6 +102,8 @@ class RaakaAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        // Continuous screen awareness (debounced/deduped in the observer).
+        screenEventListener?.invoke(event.eventType, event.packageName?.toString())
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val cls = event.className?.toString()?.takeIf { it.isNotBlank() }
             if (cls != null && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
@@ -438,6 +440,10 @@ class RaakaAccessibilityService : AccessibilityService() {
      * Partial wake lock held during the task and a 2-minute ready window,
      * then released (battery); cursor/connection remain.
      */
+    /** Hide cursor while [block] runs (e.g. screenshot capture). */
+    suspend fun <T> withCursorHidden(block: suspend () -> T): T =
+        cursor.withHiddenForGesture(block)
+
     fun setCursorTaskActive(active: Boolean, label: String? = null) {
         cursor.setTaskActive(active, label)
         if (active) {
@@ -652,6 +658,10 @@ class RaakaAccessibilityService : AccessibilityService() {
         val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
 
         fun isRunning(): Boolean = instance != null
+
+        /** Continuous-watch hook, set by RaakaApp; null when not observing. */
+        @Volatile
+        var screenEventListener: ((eventType: Int, eventPackage: String?) -> Unit)? = null
 
         /** Lifecycle hook for backend task status/result/cancel messages. */
         fun setCursorTaskActive(active: Boolean, label: String? = null) {

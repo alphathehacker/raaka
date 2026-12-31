@@ -30,6 +30,8 @@ from .protocol import (
     MessageType,
     ProtocolError,
     ScreenStatePayload,
+    NotificationUpdatePayload,
+    ScreenStateUpdatePayload,
     TaskApprovalResponsePayload,
     TaskCancelledPayload,
     TaskCancelPayload,
@@ -100,6 +102,30 @@ class RelayActionRequest(BaseModel):
     state_id: str | None = Field(default=None, max_length=128)
     timeout_ms: int | None = Field(default=None, ge=100, le=120_000)
 
+
+class RelayBatchAction(BaseModel):
+    action: AndroidActionType
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    state_id: str | None = Field(default=None, max_length=128)
+    timeout_ms: int | None = Field(default=None, ge=100, le=120_000)
+
+
+class RelayActionBatchRequest(BaseModel):
+    claim_id: str = Field(min_length=1, max_length=128)
+    actions: list[RelayBatchAction] = Field(min_length=1, max_length=10)
+
+
+
+class RelayShortcutRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    actions: list[RelayBatchAction] = Field(min_length=1, max_length=10)
+
+
+class RelayTaskMemoryRecordRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=500)
+    actions: list[RelayBatchAction] = Field(min_length=1, max_length=10)
+    outcome: Literal["succeeded", "failed"] = "succeeded"
+    duration_ms: int | None = Field(default=None, ge=0, le=3_600_000)
 
 class RelayAskUserRequest(BaseModel):
     claim_id: str = Field(min_length=1, max_length=128)
@@ -445,6 +471,69 @@ def create_app(
         _require_muse_relay_auth(request)
         return {"ok": True, "data": await agent_bridge.muse_relay.claim(body.task_id)}
 
+    @app.get("/api/v1/muse-relay/latest-screen")
+    async def muse_relay_latest_screen(
+        request: Request, device_id: str | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        # Continuous screen awareness: latest tree-summary update + age.
+        _require_muse_relay_auth(request)
+        data = agent_bridge.muse_relay.latest_screen(device_id=device_id, session_id=session_id)
+        return {"ok": True, "data": data}
+
+
+    @app.get("/api/v1/muse-relay/latest-notifications")
+    async def muse_relay_latest_notifications(
+        request: Request, device_id: str | None = None, limit: int = 20
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = agent_bridge.muse_relay.latest_notifications(device_id=device_id, limit=limit)
+        return {"ok": True, "data": data}
+
+    @app.get("/api/v1/muse-relay/shortcuts")
+    async def muse_relay_shortcuts(request: Request) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": agent_bridge.muse_relay.list_shortcuts()}
+
+    @app.post("/api/v1/muse-relay/shortcuts")
+    async def muse_relay_create_shortcut(request: Request, body: RelayShortcutRequest) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        actions = [{"action": a.action.value, "arguments": a.arguments} for a in body.actions]
+        return {"ok": True, "data": agent_bridge.muse_relay.create_shortcut(body.name, actions)}
+
+    @app.delete("/api/v1/muse-relay/shortcuts/{name}")
+    async def muse_relay_delete_shortcut(request: Request, name: str) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": agent_bridge.muse_relay.delete_shortcut(name)}
+
+    @app.post("/api/v1/muse-relay/shortcuts/{name}/run")
+    async def muse_relay_run_shortcut(request: Request, name: str) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": await agent_bridge.muse_relay.run_shortcut(name)}
+
+    @app.get("/api/v1/muse-relay/task-memory")
+    async def muse_relay_task_memory(request: Request) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": agent_bridge.muse_relay.list_task_memory()}
+
+    @app.post("/api/v1/muse-relay/task-memory/record")
+    async def muse_relay_task_memory_record(
+        request: Request, body: RelayTaskMemoryRecordRequest
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        actions = [{"action": a.action.value, "arguments": a.arguments} for a in body.actions]
+        data = agent_bridge.muse_relay.record_task_memory(
+            goal=body.goal, actions=actions, outcome=body.outcome,
+            duration_ms=body.duration_ms,
+        )
+        return {"ok": True, "data": data}
+
+    @app.get("/api/v1/muse-relay/task-memory/match")
+    async def muse_relay_task_memory_match(request: Request, goal: str) -> dict[str, Any]:
+        # Muse workflow: match first -> replay batch -> fall back to screen
+        # observation if replay fails or the screen has changed.
+        _require_muse_relay_auth(request)
+        return {"ok": True, "data": agent_bridge.muse_relay.match_task_memory(goal)}
+
     @app.get("/api/v1/muse-relay/tasks")
     async def muse_relay_tasks(request: Request) -> dict[str, Any]:
         _require_muse_relay_auth(request)
@@ -472,6 +561,18 @@ def create_app(
             arguments=body.arguments,
             state_id=body.state_id,
             timeout_ms=body.timeout_ms,
+        )
+        return {"ok": True, "data": data}
+
+    @app.post("/api/v1/muse-relay/tasks/{task_id}/actions/batch")
+    async def muse_relay_post_action_batch(
+        task_id: str, body: RelayActionBatchRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_muse_relay_auth(request)
+        data = await agent_bridge.muse_relay.post_action_batch(
+            task_id,
+            claim_id=body.claim_id,
+            actions=[a.model_dump() for a in body.actions],
         )
         return {"ok": True, "data": data}
 
@@ -578,6 +679,16 @@ def create_app(
                     assert isinstance(payload, ScreenStatePayload)
                     sessions.update_screen_state(session.session_id, payload)
                     agent_bridge.muse_relay.update_screen_state(session.session_id, payload)
+                elif envelope.type == MessageType.SCREEN_STATE_UPDATE:
+                    assert isinstance(payload, ScreenStateUpdatePayload)
+                    # Latest-screen store only; never mutate an active task's
+                    # bound screen state (stale-state guard stays intact).
+                    sessions.update_screen_update(session.session_id, payload)
+                elif envelope.type == MessageType.NOTIFICATION_UPDATE:
+                    assert isinstance(payload, NotificationUpdatePayload)
+                    agent_bridge.muse_relay.notifications.add(
+                        session.device_id, payload.model_dump(mode="json")
+                    )
                 elif envelope.type == MessageType.CONTROLLER_RESULT:
                     assert isinstance(payload, ActionResultPayload)
                     sessions.resolve_action_result(session.session_id, payload)

@@ -14,6 +14,10 @@ data class RaakaConfig(
     val speechRate: Float = 1.0f,
     val speechVolume: Float = 1.0f,
     val muteCompletionVoice: Boolean = false,
+    val alwaysSeeScreen: Boolean = true,
+    val notificationAwareness: Boolean = true,
+    val autoConnect: Boolean = true,
+    val wasConnected: Boolean = false,
 )
 
 /**
@@ -52,6 +56,10 @@ class SettingsStore(context: Context) {
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.5f, 2.0f),
             speechVolume = prefs.getFloat(KEY_SPEECH_VOLUME, 1.0f).coerceIn(0.0f, 1.0f),
             muteCompletionVoice = prefs.getBoolean(KEY_MUTE_COMPLETION_VOICE, false),
+            alwaysSeeScreen = prefs.getBoolean(KEY_ALWAYS_SEE_SCREEN, true),
+            notificationAwareness = prefs.getBoolean(KEY_NOTIFICATION_AWARENESS, true),
+            autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, true),
+            wasConnected = prefs.getBoolean(KEY_WAS_CONNECTED, false),
         )
     }
 
@@ -75,6 +83,22 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveAlwaysSeeScreen(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ALWAYS_SEE_SCREEN, enabled).apply()
+    }
+
+    fun saveNotificationAwareness(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIFICATION_AWARENESS, enabled).apply()
+    }
+
+    fun saveAutoConnect(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CONNECT, enabled).apply()
+    }
+
+    fun saveWasConnected(connected: Boolean) {
+        prefs.edit().putBoolean(KEY_WAS_CONNECTED, connected).apply()
+    }
+
     fun saveMuteCompletionVoice(muted: Boolean) {
         prefs.edit().putBoolean(KEY_MUTE_COMPLETION_VOICE, muted).apply()
     }
@@ -88,6 +112,10 @@ class SettingsStore(context: Context) {
         private const val KEY_SPEECH_RATE = "speech_rate"
         private const val KEY_SPEECH_VOLUME = "speech_volume"
         private const val KEY_MUTE_COMPLETION_VOICE = "mute_completion_voice"
+        private const val KEY_ALWAYS_SEE_SCREEN = "always_see_screen"
+        private const val KEY_NOTIFICATION_AWARENESS = "notification_awareness"
+        private const val KEY_AUTO_CONNECT = "auto_connect"
+        private const val KEY_WAS_CONNECTED = "was_connected"
         private const val DEFAULT_BACKEND_URL = "wss://127.0.0.1:8443/ws/device"
     }
 }

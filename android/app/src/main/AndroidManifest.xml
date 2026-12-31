@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Partial wake lock only during an active task + short ready window. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Auto-start/auto-connect after reboot (user toggle in Settings). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Foreground service permissions required for user-approved MediaProjection (Phase 2). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -67,6 +69,26 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+
+        <!-- Notification awareness; inactive until user grants Notification Access. -->
+        <service
+            android:name=".automation.RaakaNotificationListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Compliant foreground service for user-approved on-demand MediaProjection screenshots. -->
         <service

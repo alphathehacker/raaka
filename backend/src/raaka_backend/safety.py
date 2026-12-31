@@ -37,6 +37,7 @@ READ_ONLY_ACTIONS: frozenset[AndroidActionType] = frozenset(
         AndroidActionType.LIST_INSTALLED_APPS,
         AndroidActionType.WAIT,
         AndroidActionType.VERIFY_SCREEN_STATE,
+        AndroidActionType.GET_CLIPBOARD,
     }
 )
 

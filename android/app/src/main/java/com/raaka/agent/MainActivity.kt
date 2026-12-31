@@ -92,6 +92,15 @@ class MainActivity : ComponentActivity() {
                     var muteCompletionVoice by remember {
                         mutableStateOf(app.settingsStore.load().muteCompletionVoice)
                     }
+                    var alwaysSeeScreen by remember {
+                        mutableStateOf(app.settingsStore.load().alwaysSeeScreen)
+                    }
+                    var notificationAwareness by remember {
+                        mutableStateOf(app.settingsStore.load().notificationAwareness)
+                    }
+                    var autoConnect by remember {
+                        mutableStateOf(app.settingsStore.load().autoConnect)
+                    }
 
                     // Mirror backend task lifecycle to voice UI & speak final/approval notices safely.
                     LaunchedEffect(
@@ -187,8 +196,10 @@ class MainActivity : ComponentActivity() {
                                 app.backendClient.sendCancel(connectionState.task.taskId, "user_stopped_task")
                             },
                             onToggleKillSwitch = {
-                                if (killSwitchEngaged) app.safetyGuard.resetKillSwitch()
-                                else app.engageKillSwitchAndCancel()
+                                if (killSwitchEngaged) {
+                                    app.safetyGuard.resetKillSwitch()
+                                    app.screenObserver.resume()
+                                } else app.engageKillSwitchAndCancel()
                             },
                             onOpenSettings = { destination = RaakaDestination.SETTINGS },
                             onOpenPermissions = { destination = RaakaDestination.PERMISSIONS },
@@ -216,6 +227,23 @@ class MainActivity : ComponentActivity() {
                                     app.settingsStore.saveMuteCompletionVoice(muted)
                                     if (muted) app.ttsManager.stopSpeaking()
                                 },
+                                alwaysSeeScreen = alwaysSeeScreen,
+                                onAlwaysSeeScreenChange = { enabled ->
+                                    alwaysSeeScreen = enabled
+                                    app.settingsStore.saveAlwaysSeeScreen(enabled)
+                                    if (enabled) app.screenObserver.resume()
+                                    else app.screenObserver.stop()
+                                },
+                                notificationAwareness = notificationAwareness,
+                                onNotificationAwarenessChange = { enabled ->
+                                    notificationAwareness = enabled
+                                    app.settingsStore.saveNotificationAwareness(enabled)
+                                },
+                                autoConnect = autoConnect,
+                                onAutoConnectChange = { enabled ->
+                                    autoConnect = enabled
+                                    app.settingsStore.saveAutoConnect(enabled)
+                                },
                                 activeProviderSummary = summary,
                                 onOpenAiProviders = { destination = RaakaDestination.AI_PROVIDERS },
                                 onSave = { url, token, language, rate, volume ->
@@ -240,6 +268,13 @@ class MainActivity : ComponentActivity() {
                             accessibilityEnabled = accessibilityEnabled,
                             captureState = captureState,
                             notificationsGranted = notificationsGranted,
+                            notificationAccessGranted =
+                                androidx.core.app.NotificationManagerCompat
+                                    .getEnabledListenerPackages(this@MainActivity)
+                                    .contains(packageName),
+                            onOpenNotificationAccessSettings = {
+                                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            },
                             microphoneGranted = microphoneGranted,
                             onOpenAccessibilitySettings = {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))

@@ -141,6 +141,7 @@ class LocalSafetyGuard {
             AndroidActionType.LIST_INSTALLED_APPS,
             AndroidActionType.WAIT,
             AndroidActionType.VERIFY_SCREEN_STATE,
+            AndroidActionType.GET_CLIPBOARD,
         )
 
         private val BLOCKED_KEYWORDS = listOf(

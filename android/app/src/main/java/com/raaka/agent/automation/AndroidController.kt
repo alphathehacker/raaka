@@ -42,6 +42,35 @@ interface AccessibilityDriver {
 
     /** Cheap foreground package for event-style polling; null if unknown. */
     fun foregroundPackage(): String? = null
+
+    /** Run [block] with cursor hidden (screenshot capture). */
+    suspend fun <T> withCursorHidden(block: suspend () -> T): T = block()
+}
+
+interface ClipboardDriver {
+    /** Null when empty or blocked (Android 10+ background read restriction). */
+    fun getText(): String?
+    fun setText(text: String): Boolean
+}
+
+class LiveClipboardDriver(private val context: android.content.Context) : ClipboardDriver {
+    private val manager: android.content.ClipboardManager?
+        get() = context.getSystemService(android.content.ClipboardManager::class.java)
+
+    override fun getText(): String? = runCatching {
+        manager?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(context)?.toString()
+    }.getOrNull()
+
+    override fun setText(text: String): Boolean = runCatching {
+        manager?.setPrimaryClip(android.content.ClipData.newPlainText("Raaka", text))
+        true
+    }.getOrDefault(false)
+}
+
+object NoopClipboardDriver : ClipboardDriver {
+    override fun getText(): String? = null
+    override fun setText(text: String): Boolean = false
 }
 
 interface ScreenshotDriver {
@@ -83,6 +112,11 @@ class LiveAccessibilityDriver : AccessibilityDriver {
     override fun foregroundPackage(): String? =
         RaakaAccessibilityService.instance?.foregroundPackage()
 
+    override suspend fun <T> withCursorHidden(block: suspend () -> T): T {
+        val service = RaakaAccessibilityService.instance
+        return if (service != null) service.withCursorHidden(block) else block()
+    }
+
     override fun pressBack(): Boolean = RaakaAccessibilityService.instance?.pressBack() ?: false
     override fun pressHome(): Boolean = RaakaAccessibilityService.instance?.pressHome() ?: false
 }
@@ -120,6 +154,7 @@ class AndroidController(
     private val safetyGuard: LocalSafetyGuard,
     val stateTracker: StateTracker = StateTracker(),
     private val postActionSettleMs: Long = 90L, // v0.4.3: was 250ms; explicit-expectation verify retries below
+    private val clipboard: ClipboardDriver = NoopClipboardDriver,
 ) {
     suspend fun execute(request: ActionRequestPayload): ActionResultPayload {
         val startedAt = System.currentTimeMillis()
@@ -208,6 +243,8 @@ class AndroidController(
             AndroidActionType.PRESS_HOME -> handlePressGlobal(request, back = false, elapsedMs = elapsedMs)
             AndroidActionType.WAIT -> handleWait(request, elapsedMs)
             AndroidActionType.VERIFY_SCREEN_STATE -> handleVerifyScreenState(request, elapsedMs)
+            AndroidActionType.GET_CLIPBOARD -> handleGetClipboard(request, elapsedMs)
+            AndroidActionType.SET_CLIPBOARD -> handleSetClipboard(request, elapsedMs)
         }
     }
 
@@ -315,7 +352,8 @@ class AndroidController(
                 screenState = stateTracker.currentState()?.state,
             )
         }
-        val shot = screenshots.capture()
+        // Cursor hidden so it never appears in the captured frame.
+        val shot = accessibility.withCursorHidden { screenshots.capture() }
         if (!shot.ok) {
             val code = when (shot.errorCode) {
                 "SECURE_SCREEN" -> ErrorCode.SECURE_SCREEN
@@ -347,6 +385,51 @@ class AndroidController(
                 shot.sha256?.let { put("sha256", it) }
                 shot.base64Png?.let { put("base64", it) }
             },
+        )
+    }
+
+    private fun handleGetClipboard(request: ActionRequestPayload, elapsedMs: () -> Int): ActionResultPayload {
+        // Explicit Muse action only, never continuous. Android 10+ blocks
+        // background clipboard reads: empty/blocked returns ok with null text
+        // and a limitation note (best-effort).
+        val text = clipboard.getText()
+        return ActionResultPayload(
+            actionId = request.actionId,
+            action = request.action,
+            ok = true,
+            executed = true,
+            durationMs = elapsedMs(),
+            screenState = stateTracker.currentState()?.state,
+            data = buildJsonObject {
+                if (text != null) put("text", text.take(4000))
+                put("available", text != null)
+                if (text == null) {
+                    put("note", "Clipboard empty or read blocked by Android 10+ background restriction; open Raaka to foreground and retry.")
+                }
+            },
+        )
+    }
+
+    private fun handleSetClipboard(request: ActionRequestPayload, elapsedMs: () -> Int): ActionResultPayload {
+        val text = request.arguments.str("text")
+        if (text.isNullOrEmpty()) {
+            return errorResult(
+                request = request,
+                code = ErrorCode.INVALID_MESSAGE,
+                message = "set_clipboard requires non-empty 'text' argument.",
+                durationMs = elapsedMs(),
+                screenState = stateTracker.currentState()?.state,
+            )
+        }
+        val ok = clipboard.setText(text.take(4000))
+        return ActionResultPayload(
+            actionId = request.actionId,
+            action = request.action,
+            ok = ok,
+            executed = ok,
+            durationMs = elapsedMs(),
+            screenState = stateTracker.currentState()?.state,
+            data = buildJsonObject { put("char_count", text.take(4000).length) },
         )
     }
 

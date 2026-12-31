@@ -40,6 +40,7 @@ from .protocol import (
     ProtocolError,
     ScreenStatePayload,
 )
+from .relay_memory import NotificationStore, ShortcutStore, TaskMemoryStore
 from .safety import ActionRisk, classify_action
 from .session import SessionManager
 
@@ -199,6 +200,9 @@ class MuseRelayService:
         self._emit_ws = emit_ws
         self._redact = redact
         self._tasks: dict[str, RelayTask] = {}
+        self.notifications = NotificationStore()
+        self.shortcuts = ShortcutStore(settings.state_dir)
+        self.task_memory = TaskMemoryStore(settings.state_dir)
 
     # -- configuration / lookup -------------------------------------------------
 
@@ -215,6 +219,67 @@ class MuseRelayService:
 
     def get(self, task_id: str) -> RelayTask | None:
         return self._tasks.get(task_id)
+
+    def latest_screen(
+        self, *, device_id: str | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """Latest continuous screen-awareness update + age (relay auth at route)."""
+        self._require_configured()
+        return self.sessions.latest_screen(device_id=device_id, session_id=session_id)
+
+    def latest_notifications(self, *, device_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+        self._require_configured()
+        return self.notifications.latest(device_id, max(1, min(limit, 50)))
+
+    def list_shortcuts(self) -> dict[str, Any]:
+        self._require_configured()
+        return {"shortcuts": self.shortcuts.list()}
+
+    def create_shortcut(self, name: str, actions: list[dict[str, Any]]) -> dict[str, Any]:
+        self._require_configured()
+        try:
+            return {"shortcut": self.shortcuts.create(name, actions)}
+        except ValueError as err:
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, str(err)) from err
+
+    def delete_shortcut(self, name: str) -> dict[str, Any]:
+        self._require_configured()
+        return {"deleted": self.shortcuts.delete(name)}
+
+    async def run_shortcut(self, name: str) -> dict[str, Any]:
+        """Dispatch a task for the shortcut and replay its actions as one batch."""
+        self._require_configured()
+        shortcut = self.shortcuts.get(name)
+        if shortcut is None:
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, f"No shortcut named '{name}'.")
+        dispatched = await self.dispatch(goal=f"Shortcut: {shortcut['name']}", language="en-IN")
+        actions = [
+            {"action": AndroidActionType(spec["action"]), "arguments": spec.get("arguments") or {}}
+            for spec in shortcut["actions"]
+        ]
+        batch = await self.post_action_batch(
+            dispatched["task_id"], claim_id=dispatched["claim_id"], actions=actions
+        )
+        return {"shortcut": shortcut["name"], "dispatch": dispatched, "batch": batch}
+
+    def list_task_memory(self) -> dict[str, Any]:
+        self._require_configured()
+        return {"entries": self.task_memory.list()}
+
+    def record_task_memory(self, *, goal: str, actions: list[dict[str, Any]],
+                           outcome: str = "succeeded",
+                           duration_ms: int | None = None) -> dict[str, Any]:
+        self._require_configured()
+        try:
+            entry = self.task_memory.record(goal=goal, actions=actions,
+                                            outcome=outcome, duration_ms=duration_ms)
+        except ValueError as err:
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, str(err)) from err
+        return {"memory": entry}
+
+    def match_task_memory(self, goal: str) -> dict[str, Any]:
+        self._require_configured()
+        return self.task_memory.match(goal)
 
     def pending_count(self) -> int:
         self._expire_stale_sync()
@@ -255,6 +320,37 @@ class MuseRelayService:
         )
         if session.last_screen_state is not None:
             task.screen_state = session.last_screen_state.model_dump(mode="json")
+        # Continuous watch: start directly from the latest known screen when
+        # fresh, with actionable nodes, no initial tree roundtrip needed.
+        latest = self.sessions.latest_screen_entry(session_id=session_id)
+        fresh_latest = (
+            latest is not None
+            and not latest.payload.redacted
+            and not latest.payload.is_secure
+            and (_utc_now() - latest.received_at).total_seconds() <= 2.0
+        )
+        if fresh_latest:
+            assert latest is not None
+            task.screen_state = {
+                "state_id": latest.payload.state_id,
+                "package_name": latest.payload.package_name,
+                "activity_name": latest.payload.activity_name,
+                "width_px": latest.payload.width_px,
+                "height_px": latest.payload.height_px,
+                "orientation": latest.payload.orientation,
+                "is_secure": False,
+                "captured_at": latest.payload.captured_at,
+                "tree_summary": latest.payload.tree_summary,
+                "has_screenshot": False,
+            }
+            task.observation_data = {
+                "package_name": latest.payload.package_name,
+                "activity_name": latest.payload.activity_name,
+                "node_count": latest.payload.node_count,
+                "nodes": [n.model_dump(mode="json") for n in latest.payload.nodes],
+                "summary": latest.payload.tree_summary,
+                "source": "continuous_screen_watch",
+            }
         self._tasks[tid] = task
         session.active_task_id = tid
         log_event(logger, logging.INFO, "Muse relay task queued", task_id=tid, session_id=session_id)
@@ -276,10 +372,13 @@ class MuseRelayService:
                     "summary": "Queued for Muse. Muse will claim this task and act step by step.",
                 },
             )
-        # Initial observation so Muse's first claim already carries screen state.
-        task.observing = True
-        task.changed.clear()
-        task.dispatch_task = asyncio.create_task(self._initial_observation(task))
+        if fresh_latest:
+            task.observing = False
+        else:
+            # Initial observation so Muse's first claim already carries screen state.
+            task.observing = True
+            task.changed.clear()
+            task.dispatch_task = asyncio.create_task(self._initial_observation(task))
         return {
             "task_id": tid,
             "session_id": session_id,
@@ -560,6 +659,103 @@ class MuseRelayService:
             "action_id": pending.action_id,
             "step": task.step_count,
             "step_cap": self.settings.relay.step_cap,
+        }
+
+    async def post_action_batch(
+        self,
+        task_id: str,
+        *,
+        claim_id: str,
+        actions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Execute up to 10 actions sequentially without a Muse roundtrip
+        per step. Same claim/state/safety guards as post_action: state_id is
+        checked at batch start, later steps bind to the fresh internal state
+        from the previous result. Stops on first failure, blocked action, or
+        safety-approval requirement; returns per-step results + final screen.
+        """
+        if not actions:
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, "Batch must contain at least one action.")
+        if len(actions) > 10:
+            raise ProtocolError(ErrorCode.INVALID_MESSAGE, "Batch is capped at 10 actions.")
+        results: list[dict[str, Any]] = []
+        stopped_reason: str | None = None
+        for index, spec in enumerate(actions):
+            task = self._require_claim(task_id, claim_id)
+            action = spec["action"]
+            state_id = spec.get("state_id")
+            if state_id is None and action in STATE_BOUND_ACTIONS:
+                state_id = (task.screen_state or {}).get("state_id")
+            try:
+                posted = await self.post_action(
+                    task_id,
+                    claim_id=claim_id,
+                    action=action,
+                    arguments=spec.get("arguments") or {},
+                    state_id=state_id,
+                    timeout_ms=spec.get("timeout_ms"),
+                )
+            except ProtocolError as err:
+                results.append({
+                    "index": index, "action": action.value, "ok": False,
+                    "error": {"code": err.code.value, "message": err.message},
+                })
+                stopped_reason = err.code.value
+                break
+            if posted.get("status") == "awaiting_approval":
+                results.append({
+                    "index": index, "action": action.value, "ok": False,
+                    "status": "awaiting_approval",
+                    "action_id": posted.get("action_id"),
+                    "request_id": posted.get("request_id"),
+                })
+                stopped_reason = "awaiting_approval"
+                break
+            # Wait for the dispatched step to finish on device.
+            dispatch_task = task.dispatch_task
+            if dispatch_task is not None:
+                await asyncio.wait({dispatch_task})
+            last = task.last_result or {}
+            ok = bool(last.get("ok"))
+            results.append({
+                "index": index, "action": action.value, "ok": ok,
+                "action_id": posted.get("action_id"),
+                "step": posted.get("step"),
+                "data": last.get("data") or {},
+                "error": last.get("error"),
+            })
+            # Keep claim alive across a long batch.
+            if not task.terminal:
+                task.claim_lease_expires_at = _utc_now() + timedelta(
+                    seconds=self.settings.relay.claim_lease_seconds
+                )
+            if task.terminal:
+                stopped_reason = task.status
+                break
+            if not ok:
+                stopped_reason = "step_failed"
+                break
+        task = self._require_claim(task_id, claim_id)
+        if stopped_reason is None and results and all(r.get("ok") for r in results):
+            # Task learning: remember successful sequences for fast replay.
+            self.task_memory.record(
+                goal=task.goal,
+                actions=[{"action": spec["action"].value,
+                          "arguments": spec.get("arguments") or {}} for spec in actions],
+                outcome="succeeded",
+            )
+        final = self.public_dict(task, include_screen=True)
+        return {
+            "task_id": task_id,
+            "batch_size": len(actions),
+            "executed": len(results),
+            "stopped_reason": stopped_reason,
+            "results": results,
+            "status": final.get("status"),
+            "step": final.get("step"),
+            "screen_state": final.get("screen_state"),
+            "observation_data": final.get("observation_data"),
+            "last_result": final.get("last_result"),
         }
 
     async def ask_user(self, task_id: str, *, claim_id: str, prompt: str) -> dict[str, Any]:

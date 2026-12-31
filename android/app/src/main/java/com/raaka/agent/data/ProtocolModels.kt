@@ -51,6 +51,12 @@ enum class MessageType {
     @SerialName("screen.state")
     SCREEN_STATE,
 
+    @SerialName("screen.state_update")
+    SCREEN_STATE_UPDATE,
+
+    @SerialName("notification.update")
+    NOTIFICATION_UPDATE,
+
     @SerialName("verification.result")
     VERIFICATION_RESULT,
 
@@ -159,6 +165,12 @@ enum class AndroidActionType {
 
     @SerialName("verify_screen_state")
     VERIFY_SCREEN_STATE,
+
+    @SerialName("get_clipboard")
+    GET_CLIPBOARD,
+
+    @SerialName("set_clipboard")
+    SET_CLIPBOARD,
 }
 
 @Serializable
@@ -222,6 +234,52 @@ data class ScreenStatePayload(
     @SerialName("captured_at") val capturedAt: String,
     @SerialName("tree_summary") val treeSummary: String = "",
     @SerialName("has_screenshot") val hasScreenshot: Boolean = false,
+)
+
+@Serializable
+data class ScreenNodeSummary(
+    @SerialName("element_id") val elementId: String = "",
+    val text: String = "",
+    @SerialName("content_description") val contentDescription: String = "",
+    @SerialName("resource_id") val resourceId: String = "",
+    @SerialName("class_name") val className: String = "",
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0,
+    val clickable: Boolean = false,
+    val editable: Boolean = false,
+    val scrollable: Boolean = false,
+    val focused: Boolean = false,
+)
+
+/** Continuous screen-awareness update: tree summary + capped actionable nodes. */
+@Serializable
+data class ScreenStateUpdatePayload(
+    @SerialName("state_id") val stateId: String,
+    @SerialName("package_name") val packageName: String = "",
+    @SerialName("activity_name") val activityName: String? = null,
+    @SerialName("width_px") val widthPx: Int,
+    @SerialName("height_px") val heightPx: Int,
+    val orientation: String = "unknown",
+    @SerialName("is_secure") val isSecure: Boolean = false,
+    val redacted: Boolean = false,
+    @SerialName("captured_at") val capturedAt: String,
+    @SerialName("tree_summary") val treeSummary: String = "",
+    @SerialName("node_count") val nodeCount: Int = 0,
+    val truncated: Boolean = false,
+    @SerialName("redacted_node_count") val redactedNodeCount: Int = 0,
+    @SerialName("summary_hash") val summaryHash: String = "",
+    val nodes: List<ScreenNodeSummary> = emptyList(),
+)
+
+@Serializable
+data class NotificationUpdatePayload(
+    @SerialName("package_name") val packageName: String,
+    @SerialName("app_name") val appName: String = "",
+    val title: String = "",
+    val text: String = "",
+    @SerialName("posted_at") val postedAt: String = "",
 )
 
 @Serializable

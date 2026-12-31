@@ -7,9 +7,12 @@ import android.os.Build
 import com.raaka.agent.automation.AndroidController
 import com.raaka.agent.automation.AppManager
 import com.raaka.agent.automation.LiveAccessibilityDriver
+import com.raaka.agent.automation.LiveClipboardDriver
+import com.raaka.agent.automation.RaakaNotificationListener
 import com.raaka.agent.automation.LiveAppDriver
 import com.raaka.agent.automation.LiveScreenshotDriver
 import com.raaka.agent.automation.RaakaAccessibilityService
+import com.raaka.agent.automation.ScreenAwarenessObserver
 import com.raaka.agent.capture.MediaProjectionHolder
 import com.raaka.agent.data.ConnectionStatus
 import com.raaka.agent.data.DeviceCapabilities
@@ -51,6 +54,8 @@ class RaakaApp : Application() {
         private set
     lateinit var backendClient: BackendWebSocketClient
         private set
+    lateinit var screenObserver: ScreenAwarenessObserver
+        private set
     lateinit var voiceManager: VoiceManager
         private set
     lateinit var ttsManager: TextToSpeechManager
@@ -70,6 +75,7 @@ class RaakaApp : Application() {
             screenshots = LiveScreenshotDriver(),
             apps = LiveAppDriver(appManager),
             safetyGuard = safetyGuard,
+            clipboard = LiveClipboardDriver(this),
         )
         actionDispatcher = ActionDispatcher(
             safetyGuard = safetyGuard,
@@ -80,7 +86,42 @@ class RaakaApp : Application() {
             actionDispatcher = actionDispatcher,
             capabilitiesProvider = ::currentCapabilities,
             onTaskHistoryUpdate = { entry -> historyStore.record(entry) },
+            onConnected = {
+                settingsStore.saveWasConnected(true)
+                screenObserver.resume()
+            },
+            onDisconnected = {
+                settingsStore.saveWasConnected(false)
+                screenObserver.stop()
+            },
         )
+        // Continuous screen awareness: always watch (toggle in Settings,
+        // default on), debounced/deduped, tree summary + capped nodes only.
+        screenObserver = ScreenAwarenessObserver(
+            isEnabled = { settingsStore.load().alwaysSeeScreen },
+            isConnected = { backendClient.state.value.status == ConnectionStatus.CONNECTED },
+            isKillSwitchEngaged = { safetyGuard.killSwitchEngaged.value },
+            observe = { RaakaAccessibilityService.instance?.observeScreen() },
+            send = { update -> backendClient.sendScreenStateUpdate(update) },
+        )
+        RaakaAccessibilityService.screenEventListener = { eventType, eventPackage ->
+            screenObserver.onAccessibilityEvent(eventType, eventPackage)
+        }
+        // Notification awareness: gated by toggle + kill switch; inactive
+        // until user grants Notification Access in Android settings.
+        RaakaNotificationListener.listener = { payload ->
+            val cfg = settingsStore.load()
+            if (cfg.notificationAwareness && !safetyGuard.killSwitchEngaged.value) {
+                backendClient.sendNotificationUpdate(payload)
+            }
+        }
+        // Auto-connect after reboot/app restart when it was connected before
+        // and a token is saved (toggle in Settings, default on).
+        if (initialCfg.autoConnect && initialCfg.wasConnected &&
+            initialCfg.bearerToken.isNotBlank()
+        ) {
+            backendClient.connect()
+        }
         voiceManager = VoiceManager(
             driver = LiveSpeechRecognizerDriver(this),
             initialLanguage = VoiceLanguage.fromTag(initialCfg.languageTag),
@@ -129,6 +170,7 @@ class RaakaApp : Application() {
 
     fun engageKillSwitchAndCancel() {
         safetyGuard.engageKillSwitch()
+        screenObserver.stop()
         voiceManager.cancelSession("Kill switch engaged — voice stopped.")
         ttsManager.stopSpeaking()
         RaakaAccessibilityService.hideCursor()
