@@ -170,6 +170,8 @@ data class TapElementOutcome(
     val boundsUsed: UiBounds? = null,
     val ancestorUsed: Boolean = false,
     val editableDescendantUsed: Boolean = false,
+    val matchTier: String = "none",
+    val targetFound: Boolean = false,
 )
 
 /** Gesture (tap_coordinates/swipe) result + diagnostics. */
@@ -188,6 +190,8 @@ data class TypeTextOutcome(
     val nodeFocused: Boolean = false,
     val boundsUsed: UiBounds? = null,
     val editableDescendantUsed: Boolean = false,
+    val matchTier: String = "none",
+    val targetFound: Boolean = false,
 )
 
 /**

@@ -164,18 +164,21 @@ class RaakaAccessibilityService : AccessibilityService() {
         text: String? = null,
         contentDescription: String? = null,
         resourceId: String? = null,
+        hintText: String? = null,
     ): TapElementOutcome {
         val root = rootInActiveWindow ?: return TapElementOutcome(false, TapMethod.FAILED)
         val toRelease = mutableListOf<AccessibilityNodeInfo>()
         try {
-            val target = findMatchingNode(root, bounds, text, contentDescription, resourceId)
+            val matched = findMatchingNode(root, bounds, text, contentDescription, resourceId, hintText)
                 ?: return TapElementOutcome(false, TapMethod.FAILED, overlayAttached = cursor.isAttached)
+            val target = matched.node
             if (target !== root) toRelease.add(target)
             if (target.isPassword || !target.isEnabled) {
                 return TapElementOutcome(
                     false, TapMethod.FAILED,
                     nodeClickable = target.isClickable, nodeEditable = target.isEditable,
                     nodeFocused = target.isFocused, boundsUsed = boundsOf(target),
+                    matchTier = matched.tier, targetFound = true,
                 )
             }
             // Editable descendant (search container -> inner EditText) for focus.
@@ -222,6 +225,7 @@ class RaakaAccessibilityService : AccessibilityService() {
                     nodeClickable = target.isClickable, nodeEditable = target.isEditable,
                     nodeFocused = target.isFocused, boundsUsed = boundsUsed,
                     ancestorUsed = ancestorUsed, editableDescendantUsed = editableDescendantUsed,
+                    matchTier = matched.tier, targetFound = true,
                 )
             }
             if (clickAccepted) {
@@ -280,10 +284,15 @@ class RaakaAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return TypeTextOutcome(false)
         val toRelease = mutableListOf<AccessibilityNodeInfo>()
         try {
+            var matchTier = "none"
             var target = if (bounds != null || !resourceId.isNullOrBlank() || !hintText.isNullOrBlank()) {
+                // hintText is the resolved node's own text here: exact tier,
+                // with bounds/resource identity ranked above it.
                 findMatchingNode(root, bounds, hintText, null, resourceId)
+                    ?.also { matchTier = it.tier }?.node
             } else {
                 root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?.also { matchTier = "focused" }
             }
             if (target != null && target !== root) toRelease.add(target)
             var editableDescendantUsed = false
@@ -298,17 +307,21 @@ class RaakaAccessibilityService : AccessibilityService() {
             if (target == null) {
                 // Nothing focused/selected: first visible editable field.
                 target = findEditableDescendant(root, maxDepth = UiTreeBuilder.DEFAULT_MAX_DEPTH)
+                if (target != null && matchTier == "none") matchTier = "first_editable"
                 if (target != null) {
                     editableDescendantUsed = true
                     if (target !== root) toRelease.add(target)
                 }
             }
-            val node = target ?: return TypeTextOutcome(false, overlayAttached = cursor.isAttached)
+            val node = target ?: return TypeTextOutcome(
+                false, overlayAttached = cursor.isAttached, matchTier = matchTier,
+            )
             if (!CursorMotion.canTypeInto(flagsOf(node))) {
                 return TypeTextOutcome(
                     false, overlayAttached = cursor.isAttached,
                     nodeEditable = node.isEditable, nodeFocused = node.isFocused,
                     boundsUsed = boundsOf(node), editableDescendantUsed = editableDescendantUsed,
+                    matchTier = matchTier, targetFound = true,
                 )
             }
             val (screenW, screenH) = getScreenDimensions()
@@ -344,6 +357,8 @@ class RaakaAccessibilityService : AccessibilityService() {
                 nodeFocused = node.isFocused,
                 boundsUsed = boundsOf(node),
                 editableDescendantUsed = editableDescendantUsed,
+                matchTier = matchTier,
+                targetFound = true,
             )
         } catch (cancel: CancellationException) {
             cursor.hideNow()
@@ -492,51 +507,57 @@ class RaakaAccessibilityService : AccessibilityService() {
             }
         }
 
+    private data class MatchedNode(val node: AccessibilityNodeInfo, val tier: String)
+
+    /**
+     * Tiered live-node lookup (see [SelectorMatcher]): collects every node in
+     * one traversal and scores it; selectors are never ANDed together, so a
+     * container resolved by bounds+resource still matches when the searched
+     * text lives on a child. Non-chosen nodes are recycled (pre-API 34).
+     */
     private fun findMatchingNode(
         root: AccessibilityNodeInfo,
         bounds: UiBounds?,
         text: String?,
         contentDescription: String?,
         resourceId: String?,
-    ): AccessibilityNodeInfo? {
+        hintText: String? = null,
+    ): MatchedNode? {
+        val query = SelectorQuery(bounds, text, contentDescription, resourceId, hintText)
+        if (!query.hasSelector) return null
         val visited: MutableSet<AccessibilityNodeInfo> = Collections.newSetFromMap(IdentityHashMap())
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val candidates = mutableListOf<SelectorCandidate>()
         val rect = Rect()
 
-        fun search(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
-            if (!visited.add(node) || depth > UiTreeBuilder.DEFAULT_MAX_DEPTH) return null
-
-            val boundsMatch = if (bounds != null) {
-                node.getBoundsInScreen(rect)
-                rect.left == bounds.left && rect.top == bounds.top &&
-                    rect.right == bounds.right && rect.bottom == bounds.bottom
-            } else {
-                true
-            }
-            val resMatch = resourceId.isNullOrBlank() || node.viewIdResourceName == resourceId
-            val textMatch = text.isNullOrBlank() ||
-                node.text?.toString()?.contains(text, ignoreCase = true) == true
-            val descMatch = contentDescription.isNullOrBlank() ||
-                node.contentDescription?.toString()?.contains(contentDescription, ignoreCase = true) == true
-
-            val hasSelector = bounds != null || !resourceId.isNullOrBlank() ||
-                !text.isNullOrBlank() || !contentDescription.isNullOrBlank()
-            if (hasSelector && boundsMatch && resMatch && textMatch && descMatch) {
-                return node
-            }
-
+        fun collect(node: AccessibilityNodeInfo, depth: Int) {
+            if (!visited.add(node) || depth > UiTreeBuilder.DEFAULT_MAX_DEPTH) return
+            node.getBoundsInScreen(rect)
+            candidates.add(
+                SelectorCandidate(
+                    index = nodes.size,
+                    bounds = UiBounds(rect.left, rect.top, rect.right, rect.bottom),
+                    text = node.text?.toString().orEmpty(),
+                    contentDescription = node.contentDescription?.toString().orEmpty(),
+                    resourceId = node.viewIdResourceName.orEmpty(),
+                    clickable = node.isClickable,
+                    editable = node.isEditable,
+                    enabled = node.isEnabled,
+                    visible = node.isVisibleToUser,
+                ),
+            )
+            nodes.add(node)
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                val found = search(child, depth + 1)
-                if (found != null) {
-                    if (child !== found) safeRecycle(child)
-                    return found
-                }
-                safeRecycle(child)
+                collect(child, depth + 1)
             }
-            return null
         }
+        collect(root, 0)
 
-        return search(root, 0)
+        val match = SelectorMatcher.bestMatch(query, candidates)
+        val chosen = match?.let { nodes[it.candidate.index] }
+        nodes.forEach { if (it !== root && it !== chosen) safeRecycle(it) }
+        return if (match != null && chosen != null) MatchedNode(chosen, match.tier) else null
     }
 
     private fun findFirstScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {

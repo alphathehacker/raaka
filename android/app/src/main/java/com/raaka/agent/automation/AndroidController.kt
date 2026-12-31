@@ -29,7 +29,7 @@ import kotlinx.serialization.json.put
 interface AccessibilityDriver {
     fun isServiceEnabled(): Boolean
     fun observeScreen(): RawScreenObservation
-    suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome
+    suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?, hintText: String?): TapElementOutcome
     suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): GestureOutcome
     suspend fun swipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long): GestureOutcome
     suspend fun scrollSemantic(forward: Boolean): Boolean
@@ -54,8 +54,8 @@ class LiveAccessibilityDriver : AccessibilityDriver {
     override fun observeScreen(): RawScreenObservation =
         checkNotNull(RaakaAccessibilityService.instance) { "AccessibilityService is not enabled." }.observeScreen()
 
-    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome =
-        RaakaAccessibilityService.instance?.tapElementByTarget(bounds, text, contentDescription, resourceId)
+    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?, hintText: String?): TapElementOutcome =
+        RaakaAccessibilityService.instance?.tapElementByTarget(bounds, text, contentDescription, resourceId, hintText)
             ?: TapElementOutcome(false, TapMethod.FAILED)
 
     override suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long): GestureOutcome =
@@ -486,11 +486,18 @@ class AndroidController(
             }
         }
 
+        // Pass the resolved node's own identity (bounds+resource+its text);
+        // the original selector is only a low-tier hint, never an AND
+        // condition (WhatsApp search: text lives on a child of @e4).
         val outcome = accessibility.tapElement(
             bounds = node.bounds,
-            text = node.text.ifBlank { text },
-            contentDescription = node.contentDescription.ifBlank { desc },
+            text = node.text.ifBlank { null },
+            contentDescription = node.contentDescription.ifBlank { null },
             resourceId = node.resourceId.ifBlank { resourceId },
+            hintText = listOf(text, desc).firstOrNull {
+                !it.isNullOrBlank() && !it.equals(node.text, true) &&
+                    !it.equals(node.contentDescription, true)
+            },
         )
         if (!outcome.ok) {
             val fresh = captureFreshState()
@@ -862,6 +869,8 @@ class AndroidController(
         put("node_editable", outcome.nodeEditable)
         put("node_focused", outcome.nodeFocused)
         put("ancestor_used", outcome.ancestorUsed)
+        put("match_tier", outcome.matchTier)
+        put("target_found", outcome.targetFound)
         put("editable_descendant_used", outcome.editableDescendantUsed)
         outcome.boundsUsed?.let { b ->
             put("bounds_used", buildJsonObject {
@@ -881,6 +890,8 @@ class AndroidController(
         put("node_editable", outcome.nodeEditable)
         put("node_focused", outcome.nodeFocused)
         put("editable_descendant_used", outcome.editableDescendantUsed)
+        put("match_tier", outcome.matchTier)
+        put("target_found", outcome.targetFound)
         outcome.boundsUsed?.let { b ->
             put("bounds_used", buildJsonObject {
                 put("left", b.left); put("top", b.top); put("right", b.right); put("bottom", b.bottom)

@@ -61,7 +61,10 @@ private class FakeAccessibilityDriver : AccessibilityDriver {
     )
 
     var tapOutcome = TapElementOutcome(true, TapMethod.ACCESSIBILITY_CLICK)
-    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?): TapElementOutcome {
+    var lastTapHint: String? = null
+    var lastTapText: String? = null
+    override suspend fun tapElement(bounds: UiBounds?, text: String?, contentDescription: String?, resourceId: String?, hintText: String?): TapElementOutcome {
+        lastTapText = text; lastTapHint = hintText
         tapCount++
         return tapOutcome
     }
