@@ -1,0 +1,55 @@
+# Secrets, credentials, and runtime config
+.env
+.env.*
+!.env.example
+raaka.toml
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.enc
+.master.key
+provider_credentials.json.enc
+providers_registry.json
+
+# Runtime state and SQLite databases
+raaka-state/
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db
+*.db-wal
+*.db-shm
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Android / Gradle build intermediates & local configs
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/**/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/

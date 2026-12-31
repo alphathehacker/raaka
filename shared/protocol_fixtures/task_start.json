@@ -1,0 +1,13 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-ts-001",
+  "type": "task.start",
+  "timestamp": "2026-12-31T07:00:00Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "query": "Open Settings and turn on Wi-Fi",
+    "language": "en-IN"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-act-001",
+  "type": "controller.action",
+  "timestamp": "2026-12-31T05:00:20Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "action_id": "act-001",
+    "action": "open_app",
+    "state_id": "state-0001",
+    "arguments": {
+      "package_name": "com.android.settings"
+    },
+    "timeout_ms": 10000,
+    "requires_confirmation": false
+  }
+}

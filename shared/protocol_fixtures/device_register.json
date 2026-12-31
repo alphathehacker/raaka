@@ -1,0 +1,24 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-reg-001",
+  "type": "device.register",
+  "timestamp": "2026-12-31T05:00:00Z",
+  "device_id": "android-device-001",
+  "session_id": null,
+  "task_id": null,
+  "payload": {
+    "device_id": "android-device-001",
+    "device_model": "Pixel 8",
+    "manufacturer": "Google",
+    "android_version": "15",
+    "sdk_int": 35,
+    "app_version": "0.1.0",
+    "supported_languages": ["en-IN", "en-US", "te-IN"],
+    "capabilities": {
+      "accessibility_enabled": false,
+      "media_projection_ready": false,
+      "microphone_granted": false,
+      "notifications_granted": false
+    }
+  }
+}

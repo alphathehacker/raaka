@@ -1,0 +1,18 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-ver-001",
+  "type": "verification.result",
+  "timestamp": "2026-12-31T05:00:25Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "verification_id": "ver-001",
+    "state_id": "state-0003",
+    "verified": true,
+    "expected_summary": "Settings app open and Wi-Fi enabled",
+    "observed_summary": "Foreground package is com.android.settings; Wi-Fi toggle is checked",
+    "evidence_ids": ["obs-001", "obs-002"],
+    "mismatch_reason": null
+  }
+}

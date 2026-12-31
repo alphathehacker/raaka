@@ -1,0 +1,44 @@
+# Raaka Backend Configuration Example (Phase 1)
+# Copy to raaka.toml and configure via environment variables for secrets.
+# NEVER commit real API keys, bearer tokens, or private TLS keys.
+
+environment = "development" # "development" | "production"
+state_dir = "./raaka-state"
+
+[server]
+host = "127.0.0.1"
+port = 8443
+# Production requires TLS certificates and HTTPS/WSS.
+# Plain HTTP/WS is only allowed when allow_insecure_dev = true on loopback/dev.
+tls_enabled = false
+tls_cert_file = ""
+tls_key_file = ""
+allow_insecure_dev = true
+heartbeat_interval_seconds = 15.0
+heartbeat_timeout_seconds = 45.0
+action_timeout_seconds = 30.0
+
+[auth]
+# Supply the actual token via RAAKA_AUTH__BEARER_TOKEN (minimum 16 chars in production).
+bearer_token_env = "RAAKA_AUTH__BEARER_TOKEN"
+require_auth = true
+
+[logging]
+level = "INFO" # DEBUG | INFO | WARNING | ERROR
+json_format = true
+
+[llm]
+# Optional legacy bootstrap only. Prefer managing providers dynamically from
+# Android Settings -> AI Providers (/api/v1/providers), which encrypts API keys at
+# rest using RAAKA_MASTER_KEY (or an auto-generated 0600 <state_dir>/.master.key).
+# Google Gemini is selected by default (unconfigured until verified).
+provider = "unconfigured"
+model = ""
+base_url = ""
+api_key_env = "RAAKA_LLM__API_KEY"
+timeout_seconds = 60.0
+
+[noca]
+# Path to the unmodified upstream NVIDIA/NOCA checkout for read-only verification.
+repo_path = ""
+skills_dir = "./android_skills"

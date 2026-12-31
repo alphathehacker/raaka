@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Raaka</string>
+    <string name="accessibility_service_description">Raaka uses Android Accessibility only when you manually enable it to read on-screen UI structure and perform actions you request. Password fields are always blocked.</string>
+</resources>

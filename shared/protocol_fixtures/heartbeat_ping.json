@@ -1,0 +1,13 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-hb-001",
+  "type": "heartbeat.ping",
+  "timestamp": "2026-12-31T05:00:15Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": null,
+  "payload": {
+    "seq": 1,
+    "connection_status": "connected"
+  }
+}

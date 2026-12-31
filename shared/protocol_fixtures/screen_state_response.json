@@ -1,0 +1,21 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-scr-001",
+  "type": "screen.state",
+  "timestamp": "2026-12-31T05:00:22Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "state_id": "state-0002",
+    "package_name": "com.android.settings",
+    "activity_name": "com.android.settings.Settings",
+    "width_px": 1080,
+    "height_px": 2400,
+    "orientation": "portrait",
+    "is_secure": false,
+    "captured_at": "2026-12-31T05:00:22Z",
+    "tree_summary": "Settings root screen",
+    "has_screenshot": false
+  }
+}

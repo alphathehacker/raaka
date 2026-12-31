@@ -1,0 +1,18 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-err-001",
+  "type": "error",
+  "timestamp": "2026-12-31T05:00:35Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "code": "STATE_STALE",
+    "message": "Provided state_id does not match the current screen observation.",
+    "retryable": true,
+    "uncertain": false,
+    "details": {
+      "expected_state_id": "state-0002"
+    }
+  }
+}

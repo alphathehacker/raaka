@@ -1,0 +1,13 @@
+{
+  "protocol_version": "1.0",
+  "message_id": "msg-can-001",
+  "type": "task.cancel",
+  "timestamp": "2026-12-31T05:00:30Z",
+  "device_id": "android-device-001",
+  "session_id": "sess-abc123",
+  "task_id": "task-wifi-001",
+  "payload": {
+    "reason": "user_requested",
+    "force": false
+  }
+}
